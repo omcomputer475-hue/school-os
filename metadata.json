@@ -1,0 +1,6 @@
+{
+  "name": "SchoolOS",
+  "description": "Complete single-school management ERP for Nepal developed by Orlixa Labs, featuring BS/AD calendars, NPR fee management, double-entry accounting, and A4 document printing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
