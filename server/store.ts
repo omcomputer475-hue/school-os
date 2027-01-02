@@ -4,14 +4,19 @@ import path from 'node:path';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   Account,
+  BackupConfig,
+  ExamConfig,
+  ExamInstallment,
   JournalEntry,
   JournalLine,
   PublicUser,
   RoleDefinition,
   SchoolDatabase,
+  StudentLedgerEntry,
+  TeacherSalaryEntry,
   UserAccount,
 } from './types.ts';
-import { currentBsYear, todayKathmanduAd, todayKathmanduBs } from '../src/lib/bsDate.ts';
+import { adToBs, currentBsYear, todayKathmanduAd, todayKathmanduBs } from '../src/lib/bsDate.ts';
 import {
   getPostgresStatus,
   isLocalOnlyMode,
@@ -142,6 +147,7 @@ const ALL_MODULES = [
   'setup',
   'students',
   'admissions',
+  'families',
   'teachers',
   'staff',
   'academics',
@@ -149,6 +155,8 @@ const ALL_MODULES = [
   'timetable',
   'examinations',
   'results',
+  'quickbill',
+  'termbills',
   'fees',
   'expenses',
   'accounting',
@@ -191,7 +199,7 @@ export function defaultRoles(): RoleDefinition[] {
       slug: 'accountant',
       description: 'Manages fee billing, payments, expenses, double-entry accounting, and payroll.',
       isSystem: true,
-      modules: ['dashboard', 'students', 'fees', 'expenses', 'accounting', 'payroll', 'inventory', 'documents', 'reports', 'communication'],
+      modules: ['dashboard', 'students', 'families', 'quickbill', 'termbills', 'fees', 'expenses', 'accounting', 'payroll', 'inventory', 'documents', 'reports', 'communication'],
       permissions: { view: true, create: true, edit: true, delete: false, approve: false, print: true, export: true, publish: false, manageSettings: false },
     },
     {
@@ -218,7 +226,7 @@ export function defaultRoles(): RoleDefinition[] {
       slug: 'receptionist',
       description: 'Handles admissions, student profiles, fee inquiries, and notices.',
       isSystem: true,
-      modules: ['dashboard', 'students', 'admissions', 'fees', 'documents', 'certificates', 'communication'],
+      modules: ['dashboard', 'students', 'admissions', 'families', 'quickbill', 'termbills', 'fees', 'documents', 'certificates', 'communication'],
       permissions: { view: true, create: true, edit: true, delete: false, approve: false, print: true, export: false, publish: false, manageSettings: false },
     },
     {
@@ -325,11 +333,24 @@ export function defaultFeeCategories() {
   ];
 }
 
+export function defaultBackupConfig(): BackupConfig {
+  return {
+    autoBackupEnabled: false,
+    backupInterval: 'daily',
+    backupTime: '02:00',
+    autoSyncToSupabase: false,
+    keepLastBackups: 10,
+    lastSyncStatus: 'idle',
+    lastSyncMessage: '',
+  };
+}
+
 function createEmptyDb(): SchoolDatabase {
   const now = new Date().toISOString();
   const bsYear = currentBsYear();
   return {
     localOnlyMode: true,
+    backupConfig: defaultBackupConfig(),
     school: {
       setupCompleted: false,
       officialName: '',
@@ -397,6 +418,11 @@ function createEmptyDb(): SchoolDatabase {
     feeStructures: [],
     feeInvoices: [],
     feePayments: [],
+    studentFeePlans: [],
+    studentLedger: [],
+    families: [],
+    teacherSalaryLedger: [],
+    otherIncomes: [],
     accounts: defaultChartOfAccounts(),
     journalEntries: [],
     expenses: [],
@@ -437,6 +463,29 @@ export function loadDb(): SchoolDatabase {
       if (!memoryDb.roles?.length) memoryDb.roles = defaultRoles();
       if (!memoryDb.accounts?.length) memoryDb.accounts = defaultChartOfAccounts();
       if (!memoryDb.feeCategories?.length) memoryDb.feeCategories = defaultFeeCategories();
+      if (!memoryDb.studentFeePlans) memoryDb.studentFeePlans = [];
+      if (!memoryDb.studentLedger) memoryDb.studentLedger = [];
+      if (!memoryDb.families) memoryDb.families = [];
+      if (!memoryDb.teacherSalaryLedger) memoryDb.teacherSalaryLedger = [];
+      if (!memoryDb.otherIncomes) memoryDb.otherIncomes = [];
+      memoryDb.backupConfig = {
+        ...defaultBackupConfig(),
+        ...(memoryDb.backupConfig || {}),
+      };
+      // Ensure new 'families', 'quickbill', and 'termbills' modules are accessible to existing core roles
+      for (const r of memoryDb.roles) {
+        if (['admin', 'principal', 'accountant', 'receptionist'].includes(r.slug)) {
+          if (!r.modules.includes('families')) r.modules.push('families');
+          if (!r.modules.includes('quickbill')) r.modules.push('quickbill');
+          if (!r.modules.includes('termbills')) r.modules.push('termbills');
+        }
+      }
+      // Ensure every academic year has an examConfigs array (without overwriting customized configs)
+      for (const ay of memoryDb.academicYears) {
+        if (!Array.isArray(ay.examConfigs)) {
+          ay.examConfigs = [];
+        }
+      }
       const useLocal = memoryDb.localOnlyMode !== false;
       memoryDb.localOnlyMode = useLocal;
       setLocalOnlyMode(useLocal);
@@ -624,10 +673,19 @@ export function replaceDbFromBackup(incoming: Partial<SchoolDatabase>): SchoolDa
     ...incoming,
     sessionSecret: incoming.sessionSecret || current.sessionSecret,
     localOnlyMode: current.localOnlyMode ?? true,
+    backupConfig: {
+      ...defaultBackupConfig(),
+      ...(current.backupConfig || incoming.backupConfig || {}),
+    },
   };
   if (!next.roles?.length) next.roles = defaultRoles();
   if (!next.accounts?.length) next.accounts = defaultChartOfAccounts();
   if (!next.feeCategories?.length) next.feeCategories = defaultFeeCategories();
+  if (!next.studentFeePlans) next.studentFeePlans = [];
+  if (!next.studentLedger) next.studentLedger = [];
+  if (!next.families) next.families = [];
+  if (!next.teacherSalaryLedger) next.teacherSalaryLedger = [];
+  if (!next.otherIncomes) next.otherIncomes = [];
   saveDb(next);
   return next;
 }
@@ -664,6 +722,7 @@ export function recordAudit(
   action: string,
   recordId: string,
   summary: string,
+  extra?: { previousValue?: string; updatedValue?: string; approvedBy?: string },
 ): void {
   db.auditLogs.unshift({
     id: crypto.randomUUID(),
@@ -674,9 +733,121 @@ export function recordAudit(
     action,
     recordId,
     summary,
+    previousValue: extra?.previousValue,
+    updatedValue: extra?.updatedValue,
+    approvedBy: extra?.approvedBy,
     createdAt: new Date().toISOString(),
   });
   if (db.auditLogs.length > 500) db.auditLogs = db.auditLogs.slice(0, 500);
+}
+
+export function generateExamInstallments(
+  annualTotalFee: number,
+  discount: number,
+  adjustmentAmount: number,
+  examConfigs: ExamConfig[],
+  previousYearDue = 0,
+): ExamInstallment[] {
+  const ordered = [...examConfigs].sort((a, b) => a.order - b.order);
+  if (ordered.length === 0) return [];
+  const netAnnual = Math.max(0, Math.round((annualTotalFee - discount + adjustmentAmount + previousYearDue) * 100) / 100);
+  const baseShare = Math.floor((netAnnual / ordered.length) * 100) / 100;
+  let allocated = 0;
+  return ordered.map((cfg, idx) => {
+    const isLast = idx === ordered.length - 1;
+    const amount = isLast
+      ? Math.round((netAnnual - allocated) * 100) / 100
+      : baseShare;
+    allocated = Math.round((allocated + amount) * 100) / 100;
+    return {
+      id: `inst-${cfg.id}-${idx + 1}`,
+      examConfigId: cfg.id,
+      examName: cfg.name,
+      order: cfg.order,
+      amount,
+      paidAmount: 0,
+      dueDateAd: cfg.endDateAd || '',
+      dueDateBs: cfg.endDateBs || '',
+      status: amount === 0 ? 'Paid' : 'Unpaid',
+    };
+  });
+}
+
+export function computeStudentLedgerBalance(db: SchoolDatabase, studentId: string): number {
+  const entries = (db.studentLedger || []).filter((e) => e.studentId === studentId);
+  return Math.round(
+    entries.reduce((sum, e) => sum + Number(e.debit || 0) - Number(e.credit || 0), 0) * 100,
+  ) / 100;
+}
+
+export function appendStudentLedgerEntry(
+  db: SchoolDatabase,
+  entry: Omit<StudentLedgerEntry, 'id' | 'balanceAfter' | 'createdAt'>,
+): StudentLedgerEntry {
+  if (!db.studentLedger) db.studentLedger = [];
+  const currentBal = computeStudentLedgerBalance(db, entry.studentId);
+  const balanceAfter = Math.round((currentBal + Number(entry.debit || 0) - Number(entry.credit || 0)) * 100) / 100;
+  const full: StudentLedgerEntry = {
+    ...entry,
+    id: crypto.randomUUID(),
+    balanceAfter,
+    createdAt: new Date().toISOString(),
+  };
+  db.studentLedger.push(full);
+  return full;
+}
+
+export function computeTeacherPayable(db: SchoolDatabase, staffId: string): {
+  monthlySalary: number;
+  previousDue: number;
+  totalEarned: number;
+  totalPaid: number;
+  totalAdvance: number;
+  remainingPayable: number;
+} {
+  const st = db.staff.find((s) => s.id === staffId);
+  const monthlySalary = Math.round(((st?.basicSalary || 0) + (st?.allowances || 0)) * 100) / 100;
+  const entries = (db.teacherSalaryLedger || []).filter((e) => e.staffId === staffId);
+  const previousDue = Math.round(
+    entries.filter((e) => e.entryType === 'PREVIOUS_DUE').reduce((s, e) => s + e.credit - e.debit, 0) * 100,
+  ) / 100;
+  const totalEarned = Math.round(
+    entries.filter((e) => e.entryType === 'SALARY_EARNED').reduce((s, e) => s + e.credit - e.debit, 0) * 100,
+  ) / 100;
+  const totalPaid = Math.round(
+    entries.filter((e) => e.entryType === 'SALARY_PAYMENT').reduce((s, e) => s + e.debit - e.credit, 0) * 100,
+  ) / 100;
+  const totalAdvance = Math.round(
+    entries.filter((e) => e.entryType === 'ADVANCE').reduce((s, e) => s + e.debit - e.credit, 0) * 100,
+  ) / 100;
+  const remainingPayable = Math.round(
+    entries.reduce((s, e) => s + Number(e.credit || 0) - Number(e.debit || 0), 0) * 100,
+  ) / 100;
+  return {
+    monthlySalary,
+    previousDue,
+    totalEarned,
+    totalPaid,
+    totalAdvance,
+    remainingPayable,
+  };
+}
+
+export function appendTeacherSalaryEntry(
+  db: SchoolDatabase,
+  entry: Omit<TeacherSalaryEntry, 'id' | 'payableAfter' | 'createdAt'>,
+): TeacherSalaryEntry {
+  if (!db.teacherSalaryLedger) db.teacherSalaryLedger = [];
+  const currentPayable = computeTeacherPayable(db, entry.staffId).remainingPayable;
+  const payableAfter = Math.round((currentPayable + Number(entry.credit || 0) - Number(entry.debit || 0)) * 100) / 100;
+  const full: TeacherSalaryEntry = {
+    ...entry,
+    id: crypto.randomUUID(),
+    payableAfter,
+    createdAt: new Date().toISOString(),
+  };
+  db.teacherSalaryLedger.push(full);
+  return full;
 }
 
 export function mapExpenseCategoryToAccountId(category: string): string {
@@ -716,7 +887,7 @@ export function postJournalEntry(
     voucherNumber: nextDocNumber(db, 'VCH'),
     voucherType: opts.voucherType,
     entryDateAd: dateAd,
-    entryDateBs: todayKathmanduBs(),
+    entryDateBs: adToBs(dateAd) || todayKathmanduBs(),
     description: opts.description,
     referenceModule: opts.referenceModule,
     referenceId: opts.referenceId,

@@ -6,7 +6,12 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { createServer as createViteServer } from 'vite';
 import { z } from 'zod';
 import {
+  appendStudentLedgerEntry,
+  appendTeacherSalaryEntry,
   computeAccountBalances,
+  computeTeacherPayable,
+  defaultBackupConfig,
+  generateExamInstallments,
   getSupabaseStatus,
   getUploadDir,
   hashPassword,
@@ -25,16 +30,21 @@ import {
   verifyPassword,
 } from './server/store.ts';
 import type {
+  ExamConfig,
+  FamilyAccount,
   FeeInvoice,
   FeeInvoiceItem,
+  OtherIncomeRecord,
   PublicUser,
   RoleDefinition,
   SchoolClass,
   Student,
+  StudentFeePlan,
   UserAccount,
 } from './server/types.ts';
 import {
   adToBs,
+  bsToAd,
   currentBsYear,
   nebGradeFromPercentage,
   todayKathmanduAd,
@@ -434,6 +444,20 @@ async function startServer() {
       closingTime: z.string().max(20).optional().default('16:00'),
     }),
     academicYearName: z.string().min(4).max(30).optional(),
+    academicYearStartDate: z.string().max(30).optional(),
+    academicYearEndDate: z.string().max(30).optional(),
+    examConfigs: z.array(z.object({
+      id: z.string().optional(),
+      name: z.string().min(1).max(120),
+      order: z.number().int().min(1).max(20),
+      startDateAd: z.string().optional().default(''),
+      endDateAd: z.string().optional().default(''),
+      startDateBs: z.string().optional().default(''),
+      endDateBs: z.string().optional().default(''),
+      resultPublishDateAd: z.string().optional().default(''),
+      resultPublishDateBs: z.string().optional().default(''),
+      status: z.enum(['Scheduled', 'Ongoing', 'Completed', 'Published']).optional().default('Scheduled'),
+    })).optional().default([]),
     classes: z.array(z.string().min(1).max(40)).optional().default([]),
     defaultTuitionFee: z.number().min(0).max(500000).optional().default(0),
     defaultAdmissionFee: z.number().min(0).max(500000).optional().default(0),
@@ -457,7 +481,10 @@ async function startServer() {
       res.status(400).json({ error: 'Please complete all required fields accurately.', details: parsed.error.flatten() });
       return;
     }
-    const { school, admin, classes: classNames, defaultTuitionFee, defaultAdmissionFee, academicYearName } = parsed.data;
+    const {
+      school, admin, classes: classNames, defaultTuitionFee, defaultAdmissionFee,
+      academicYearName, academicYearStartDate, academicYearEndDate, examConfigs,
+    } = parsed.data;
     const now = new Date().toISOString();
     const bsYear = currentBsYear();
 
@@ -469,18 +496,37 @@ async function startServer() {
       updatedAt: now,
     };
 
-    // Configure initial academic year
+    // Configure initial academic year with dynamic exam configurations
     const ayId = 'ay-current';
+    const normalizedExamConfigs: ExamConfig[] = (examConfigs || []).map((cfg, idx) => {
+      const startAd = cfg.startDateAd || `${new Date().getFullYear()}-06-15`;
+      const endAd = cfg.endDateAd || startAd;
+      return {
+        id: cfg.id || `excfg-${crypto.randomUUID().slice(0, 8)}`,
+        name: cfg.name.trim(),
+        order: cfg.order || idx + 1,
+        startDateAd: startAd,
+        endDateAd: endAd,
+        startDateBs: cfg.startDateBs || (cfg.startDateAd ? adToBs(cfg.startDateAd) : ''),
+        endDateBs: cfg.endDateBs || (cfg.endDateAd ? adToBs(cfg.endDateAd) : ''),
+        resultPublishDateAd: cfg.resultPublishDateAd || '',
+        resultPublishDateBs: cfg.resultPublishDateBs || (cfg.resultPublishDateAd ? adToBs(cfg.resultPublishDateAd) : ''),
+        status: cfg.status || 'Scheduled',
+      };
+    });
+    const startAdYear = academicYearStartDate || `${new Date().getFullYear()}-04-14`;
+    const endAdYear = academicYearEndDate || `${new Date().getFullYear() + 1}-04-13`;
     db.academicYears = [
       {
         id: ayId,
         name: academicYearName || `${bsYear}/${Number(bsYear) + 1}`,
-        startDateAd: `${new Date().getFullYear()}-04-14`,
-        endDateAd: `${new Date().getFullYear() + 1}-04-13`,
-        startDateBs: `${bsYear}-01-01`,
-        endDateBs: `${bsYear}-12-30`,
+        startDateAd: startAdYear,
+        endDateAd: endAdYear,
+        startDateBs: adToBs(startAdYear) || `${bsYear}-01-01`,
+        endDateBs: adToBs(endAdYear) || `${bsYear}-12-30`,
         isCurrent: true,
         isArchived: false,
+        examConfigs: normalizedExamConfigs,
       },
     ];
 
@@ -788,19 +834,43 @@ async function startServer() {
     const db = loadDb();
     const balances = computeAccountBalances(db);
     const totalBilled = db.feeInvoices.reduce((s, i) => s + Number(i.totalAmount || 0), 0);
-    const totalCollected = db.feePayments.filter((p) => !p.isRefund).reduce((s, p) => s + Number(p.amount || 0), 0);
+    const totalCollected = db.feePayments.filter((p) => !p.isRefund && !p.isReversed).reduce((s, p) => s + Number(p.amount || 0), 0);
     const totalExpensesApproved = db.expenses
       .filter((e) => e.approvalStatus === 'Approved')
       .reduce((s, e) => s + Number(e.amount || 0), 0);
     const pendingExpenses = db.expenses.filter((e) => e.approvalStatus === 'Pending').length;
     const todayAd = todayKathmanduAd();
     const todayCollection = db.feePayments
-      .filter((p) => !p.isRefund && p.paymentDateAd === todayAd)
+      .filter((p) => !p.isRefund && !p.isReversed && p.paymentDateAd === todayAd)
       .reduce((s, p) => s + Number(p.amount || 0), 0);
     const todayStudentAttendance = db.attendance.filter((a) => a.entityType === 'student' && a.dateAd === todayAd);
     const presentToday = todayStudentAttendance.filter((a) => a.status === 'Present' || a.status === 'Late').length;
     const cashBalance = balances['acc-1001']?.balance || 0;
     const bankBalance = balances['acc-1010']?.balance || 0;
+
+    const currentAy = db.academicYears.find((a) => a.isCurrent) || db.academicYears[0];
+    const totalAnnualFees = (db.studentFeePlans || [])
+      .filter((p) => !currentAy || p.academicYearId === currentAy.id)
+      .reduce((s, p) => s + Math.max(0, Number(p.annualTotalFee || 0) - Number(p.discount || 0) + Number(p.adjustmentAmount || 0)), 0);
+    const activeExamConfig = currentAy?.examConfigs?.find((e) => e.status === 'Ongoing' || e.status === 'Scheduled') || currentAy?.examConfigs?.[0];
+    const currentExamCollection = activeExamConfig
+      ? db.feePayments
+          .filter((p) => !p.isRefund && !p.isReversed && (p.examinationId === activeExamConfig.id || (p.examName && p.examName === activeExamConfig.name)))
+          .reduce((s, p) => s + Number(p.amount || 0), 0)
+      : 0;
+    const staffWithSalary = db.staff.map((st) => ({
+      ...st,
+      salarySummary: computeTeacherPayable(db, st.id),
+    }));
+    const totalSalaryPayable = Math.round(
+      staffWithSalary.reduce((s, st) => s + Math.max(0, st.salarySummary.remainingPayable), 0) * 100,
+    ) / 100;
+    const totalSalaryPaid = Math.round(
+      staffWithSalary.reduce((s, st) => s + Math.max(0, st.salarySummary.totalPaid), 0) * 100,
+    ) / 100;
+    const totalOtherIncome = Math.round(
+      (db.otherIncomes || []).reduce((s, inc) => s + Number(inc.amount || 0), 0) * 100,
+    ) / 100;
 
     res.json({
       school: db.school,
@@ -811,7 +881,7 @@ async function startServer() {
       timetable: db.timetable,
       homework: db.homework,
       students: db.students.map((st) => ({ ...st, balance: getStudentBalance(db, st.id) })),
-      staff: db.staff,
+      staff: staffWithSalary,
       leaves: db.leaves,
       attendance: db.attendance,
       examinations: db.examinations,
@@ -820,6 +890,11 @@ async function startServer() {
       feeStructures: db.feeStructures,
       feeInvoices: db.feeInvoices,
       feePayments: db.feePayments,
+      studentFeePlans: db.studentFeePlans || [],
+      studentLedger: db.studentLedger || [],
+      families: db.families || [],
+      teacherSalaryLedger: db.teacherSalaryLedger || [],
+      otherIncomes: db.otherIncomes || [],
       accounts: db.accounts.map((acc) => ({ ...acc, ...(balances[acc.id] || { debit: 0, credit: 0, balance: 0 }) })),
       journalEntries: db.journalEntries,
       expenses: db.expenses,
@@ -854,8 +929,14 @@ async function startServer() {
         cashBalance,
         bankBalance,
         pendingApprovals: pendingExpenses + db.leaves.filter((l) => l.status === 'Pending').length,
+        totalAnnualFees,
+        currentExamCollection,
+        totalSalaryPayable,
+        totalSalaryPaid,
+        totalOtherIncome,
       },
       supabase: getSupabaseStatus(),
+      backupConfig: db.backupConfig || defaultBackupConfig(),
     });
   });
 
@@ -915,8 +996,15 @@ async function startServer() {
   app.post('/api/supabase/sync-now', requireAuth, requireModule('settings', 'manageSettings'), async (req: AuthedRequest, res) => {
     try {
       const result = await syncLocalDbToSupabase();
+      const db = loadDb();
+      db.backupConfig = {
+        ...defaultBackupConfig(),
+        ...(db.backupConfig || {}),
+        lastSyncAt: new Date().toISOString(),
+        lastSyncStatus: result.ok ? 'ok' : 'error',
+        lastSyncMessage: result.message,
+      };
       if (result.ok) {
-        const db = loadDb();
         recordAudit(
           db,
           req.authUser!,
@@ -925,14 +1013,25 @@ async function startServer() {
           'SUPABASE',
           result.message,
         );
-        saveDb(db);
       }
-      res.json(result);
+      saveDb(db);
+      res.json({ ...result, backupConfig: db.backupConfig });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to sync data to Supabase.';
+      const db = loadDb();
+      db.backupConfig = {
+        ...defaultBackupConfig(),
+        ...(db.backupConfig || {}),
+        lastSyncAt: new Date().toISOString(),
+        lastSyncStatus: 'error',
+        lastSyncMessage: msg,
+      };
+      saveDb(db);
       res.status(500).json({
         ok: false,
-        message: err instanceof Error ? err.message : 'Failed to sync data to Supabase.',
+        message: msg,
         supabase: getSupabaseStatus(),
+        backupConfig: db.backupConfig,
       });
     }
   });
@@ -942,9 +1041,11 @@ async function startServer() {
       const migrationsDir = path.resolve(process.cwd(), 'supabase', 'migrations');
       const sql001Path = path.join(migrationsDir, '001_schoolos_schema.sql');
       const sql002Path = path.join(migrationsDir, '002_schoolos_complete_sync.sql');
+      const sql003Path = path.join(migrationsDir, '003_accounting_payroll_academic_setup.sql');
       const sql001 = fs.existsSync(sql001Path) ? fs.readFileSync(sql001Path, 'utf8') : '';
       const sql002 = fs.existsSync(sql002Path) ? fs.readFileSync(sql002Path, 'utf8') : '';
-      res.json({ sql001, sql002 });
+      const sql003 = fs.existsSync(sql003Path) ? fs.readFileSync(sql003Path, 'utf8') : '';
+      res.json({ sql001, sql002, sql003 });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Could not read Supabase migration files.',
@@ -974,6 +1075,12 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid backup file. Please upload a valid SchoolOS JSON backup.' });
       return;
     }
+    // Save safety snapshot before replacing local data
+    try {
+      createLocalBackupSnapshot(loadDb(), 'pre-restore');
+    } catch {
+      // Proceed even if safety snapshot cannot be written
+    }
     const nextDb = replaceDbFromBackup(parsed.data as unknown as Parameters<typeof replaceDbFromBackup>[0]);
     recordAudit(
       nextDb,
@@ -990,6 +1097,170 @@ async function startServer() {
       invoices: nextDb.feeInvoices.length,
       classes: nextDb.classes.length,
     });
+  });
+
+  // ========================================================================
+  // SCHEDULED LOCAL BACKUPS & AUTO-SYNC TO SUPABASE
+  // ========================================================================
+  app.get('/api/admin/backup-config', requireAuth, requireModule('settings', 'manageSettings'), (_req: AuthedRequest, res) => {
+    const db = loadDb();
+    res.json({
+      backupConfig: { ...defaultBackupConfig(), ...(db.backupConfig || {}) },
+      snapshots: listBackupSnapshots(),
+      supabase: getSupabaseStatus(),
+    });
+  });
+
+  app.put('/api/admin/backup-config', requireAuth, requireModule('settings', 'manageSettings'), (req: AuthedRequest, res) => {
+    const schema = z.object({
+      autoBackupEnabled: z.boolean(),
+      backupInterval: z.enum(['manual', 'hourly', 'every_6h', 'daily', 'weekly']),
+      backupTime: z.string().regex(/^\d{2}:\d{2}$/, 'Use HH:mm format (e.g. 02:00)'),
+      autoSyncToSupabase: z.boolean(),
+      keepLastBackups: z.number().int().min(1).max(100),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid backup schedule configuration.' });
+      return;
+    }
+    const db = loadDb();
+    db.backupConfig = {
+      ...defaultBackupConfig(),
+      ...(db.backupConfig || {}),
+      ...parsed.data,
+    };
+    recordAudit(
+      db,
+      req.authUser!,
+      'settings',
+      'UPDATE_BACKUP_CONFIG',
+      'BACKUP',
+      `Updated backup schedule: ${parsed.data.autoBackupEnabled ? parsed.data.backupInterval : 'disabled'}, auto-sync ${parsed.data.autoSyncToSupabase ? 'enabled' : 'disabled'}, keep last ${parsed.data.keepLastBackups}.`,
+    );
+    saveDb(db);
+    res.json({
+      backupConfig: db.backupConfig,
+      snapshots: listBackupSnapshots(),
+    });
+  });
+
+  app.post('/api/admin/backup-now', requireAuth, requireModule('settings', 'manageSettings'), async (req: AuthedRequest, res) => {
+    try {
+      const db = loadDb();
+      const snapshot = createLocalBackupSnapshot(db, 'manual');
+      recordAudit(
+        db,
+        req.authUser!,
+        'settings',
+        'CREATE_BACKUP_SNAPSHOT',
+        snapshot.filename,
+        `Created manual server backup snapshot (${snapshot.filename}).`,
+      );
+      let syncMessage = '';
+      if (db.backupConfig?.autoSyncToSupabase) {
+        const syncRes = await syncLocalDbToSupabase();
+        db.backupConfig = {
+          ...defaultBackupConfig(),
+          ...(db.backupConfig || {}),
+          lastSyncAt: new Date().toISOString(),
+          lastSyncStatus: syncRes.ok ? 'ok' : 'skipped',
+          lastSyncMessage: syncRes.message,
+        };
+        syncMessage = syncRes.message;
+      }
+      saveDb(db);
+      res.json({
+        ok: true,
+        snapshot,
+        backupConfig: db.backupConfig,
+        snapshots: listBackupSnapshots(),
+        syncMessage,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to create backup snapshot.',
+      });
+    }
+  });
+
+  app.get('/api/admin/backups/:filename/download', requireAuth, requireModule('settings', 'manageSettings'), (req: AuthedRequest, res) => {
+    const safeName = sanitizeBackupFilename(req.params.filename);
+    if (!safeName) {
+      res.status(400).json({ error: 'Invalid backup filename.' });
+      return;
+    }
+    const filePath = path.join(BACKUP_DIR, safeName);
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Backup snapshot not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.sendFile(filePath);
+  });
+
+  app.post('/api/admin/backups/:filename/restore', requireAuth, requireModule('settings', 'manageSettings'), (req: AuthedRequest, res) => {
+    const safeName = sanitizeBackupFilename(req.params.filename);
+    if (!safeName) {
+      res.status(400).json({ error: 'Invalid backup filename.' });
+      return;
+    }
+    const filePath = path.join(BACKUP_DIR, safeName);
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Backup snapshot not found.' });
+      return;
+    }
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || !parsed.school) {
+        res.status(400).json({ error: 'Corrupt backup snapshot file.' });
+        return;
+      }
+      // Always take a pre-restore safety snapshot first
+      createLocalBackupSnapshot(loadDb(), 'pre-restore');
+      const nextDb = replaceDbFromBackup(parsed as unknown as Parameters<typeof replaceDbFromBackup>[0]);
+      recordAudit(
+        nextDb,
+        req.authUser!,
+        'settings',
+        'RESTORE_BACKUP_SNAPSHOT',
+        safeName,
+        `Restored server backup snapshot ${safeName} (${nextDb.students.length} students, ${nextDb.feeInvoices.length} invoices).`,
+      );
+      saveDb(nextDb);
+      res.json({
+        ok: true,
+        filename: safeName,
+        students: nextDb.students.length,
+        invoices: nextDb.feeInvoices.length,
+        classes: nextDb.classes.length,
+        snapshots: listBackupSnapshots(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to restore backup snapshot.',
+      });
+    }
+  });
+
+  app.delete('/api/admin/backups/:filename', requireAuth, requireModule('settings', 'manageSettings'), (req: AuthedRequest, res) => {
+    const safeName = sanitizeBackupFilename(req.params.filename);
+    if (!safeName) {
+      res.status(400).json({ error: 'Invalid backup filename.' });
+      return;
+    }
+    const filePath = path.join(BACKUP_DIR, safeName);
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Backup snapshot not found.' });
+      return;
+    }
+    fs.unlinkSync(filePath);
+    const db = loadDb();
+    recordAudit(db, req.authUser!, 'settings', 'DELETE_BACKUP_SNAPSHOT', safeName, `Deleted backup snapshot ${safeName}.`);
+    saveDb(db);
+    res.json({ ok: true, snapshots: listBackupSnapshots() });
   });
 
   // ========================================================================
@@ -1228,6 +1499,8 @@ async function startServer() {
     yearlyGuardianDealNotes: z.string().max(300).optional().default(''),
     openingDueAmount: z.number().min(0).max(5_000_000).optional().default(0),
     openingDueNote: z.string().max(160).optional().default(''),
+    annualTotalFee: z.number().min(0).max(5_000_000).optional().default(0),
+    annualFeeDiscount: z.number().min(0).max(5_000_000).optional().default(0),
     autoInvoice: z.boolean().optional().default(true),
   });
 
@@ -1316,6 +1589,129 @@ async function startServer() {
         parsed.data.openingDueAmount,
         parsed.data.openingDueNote,
       );
+      if (openingDueInvoice) {
+        appendStudentLedgerEntry(db, {
+          dateAd: openingDueInvoice.issueDateAd,
+          dateBs: openingDueInvoice.issueDateBs,
+          invoiceNumber: openingDueInvoice.invoiceNumber,
+          studentId: student.id,
+          academicYearId: student.academicYearId,
+          particulars: parsed.data.openingDueNote || 'Previous Academic Year Due',
+          entryType: 'PREVIOUS_DUE',
+          debit: openingDueInvoice.totalAmount,
+          credit: 0,
+          sourceId: openingDueInvoice.id,
+          createdBy: req.authUser!.fullName,
+        });
+      }
+    }
+
+    // Annual Fee Plan (auto-split evenly across current academic year's dynamic examinations)
+    let feePlan: StudentFeePlan | null = null;
+    if (parsed.data.annualTotalFee > 0) {
+      if (!db.studentFeePlans) db.studentFeePlans = [];
+      const currentAy = db.academicYears.find((a) => a.id === student.academicYearId) || db.academicYears.find((a) => a.isCurrent) || db.academicYears[0];
+      const examConfigs = currentAy?.examConfigs || [];
+      const netAnnual = Math.max(0, Math.round((parsed.data.annualTotalFee - parsed.data.annualFeeDiscount) * 100) / 100);
+      const installments = generateExamInstallments(parsed.data.annualTotalFee, parsed.data.annualFeeDiscount, 0, examConfigs);
+      feePlan = {
+        id: crypto.randomUUID(),
+        studentId: student.id,
+        academicYearId: student.academicYearId,
+        annualTotalFee: parsed.data.annualTotalFee,
+        previousYearDue: parsed.data.openingDueAmount || 0,
+        discount: parsed.data.annualFeeDiscount || 0,
+        adjustmentAmount: 0,
+        adjustmentNote: '',
+        installments,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      db.studentFeePlans.push(feePlan);
+      // Create annual fee invoice & ledger debit only if not double-billed with autoInvoice
+      if (netAnnual > 0 && !initialInvoice) {
+        const invNo = nextDocNumber(db, 'INV');
+        const dateAd = todayKathmanduAd();
+        const dateBs = todayKathmanduBs();
+        const annualInv: FeeInvoice = {
+          id: crypto.randomUUID(),
+          invoiceNumber: invNo,
+          studentId: student.id,
+          academicYearId: student.academicYearId,
+          classId: student.classId,
+          billingPeriod: `Annual Fee (${currentAy?.name || currentBsYear()})`,
+          idempotencyKey: `${student.id}:annual:${student.academicYearId}`,
+          issueDateAd: dateAd,
+          issueDateBs: dateBs,
+          dueDateAd: dateAd,
+          dueDateBs: dateBs,
+          items: [{ categoryId: 'annual-plan', name: `Annual Tuition & Academic Fee (${currentAy?.name || ''})`, amount: parsed.data.annualTotalFee }],
+          subtotal: parsed.data.annualTotalFee,
+          discount: parsed.data.annualFeeDiscount || 0,
+          fine: 0,
+          totalAmount: netAnnual,
+          paidAmount: 0,
+          status: 'Unpaid',
+          createdAt: new Date().toISOString(),
+        };
+        const je = postJournalEntry(db, {
+          voucherType: 'Journal',
+          description: `Annual Fee Plan ${invNo} — ${student.fullName}`,
+          referenceModule: 'fees',
+          referenceId: annualInv.id,
+          createdBy: req.authUser!.fullName,
+          lines: [
+            { accountId: 'acc-1100', debit: netAnnual, credit: 0, memo: invNo },
+            ...(parsed.data.annualFeeDiscount > 0 ? [{ accountId: 'acc-5050', debit: parsed.data.annualFeeDiscount, credit: 0, memo: 'Annual fee discount' }] : []),
+            { accountId: 'acc-4001', debit: 0, credit: parsed.data.annualTotalFee, memo: annualInv.billingPeriod },
+          ],
+        });
+        annualInv.journalEntryId = je.id;
+        db.feeInvoices.unshift(annualInv);
+        initialInvoice = annualInv;
+        appendStudentLedgerEntry(db, {
+          dateAd,
+          dateBs,
+          invoiceNumber: invNo,
+          studentId: student.id,
+          academicYearId: student.academicYearId,
+          particulars: `Annual Fee Charged (${currentAy?.name || ''})`,
+          entryType: 'FEE_CHARGE',
+          debit: parsed.data.annualTotalFee,
+          credit: 0,
+          sourceId: annualInv.id,
+          createdBy: req.authUser!.fullName,
+        });
+        if (parsed.data.annualFeeDiscount > 0) {
+          appendStudentLedgerEntry(db, {
+            dateAd,
+            dateBs,
+            invoiceNumber: invNo,
+            studentId: student.id,
+            academicYearId: student.academicYearId,
+            particulars: 'Annual Fee Discount Allowed',
+            entryType: 'DISCOUNT',
+            debit: 0,
+            credit: parsed.data.annualFeeDiscount,
+            sourceId: annualInv.id,
+            createdBy: req.authUser!.fullName,
+          });
+        }
+      }
+    } else if (initialInvoice) {
+      appendStudentLedgerEntry(db, {
+        dateAd: initialInvoice.issueDateAd,
+        dateBs: initialInvoice.issueDateBs,
+        invoiceNumber: initialInvoice.invoiceNumber,
+        studentId: student.id,
+        academicYearId: student.academicYearId,
+        particulars: initialInvoice.billingPeriod,
+        entryType: 'FEE_CHARGE',
+        debit: initialInvoice.totalAmount,
+        credit: 0,
+        sourceId: initialInvoice.id,
+        createdBy: req.authUser!.fullName,
+      });
     }
 
     recordAudit(
@@ -1324,13 +1720,14 @@ async function startServer() {
       'students',
       'ADMIT_STUDENT',
       student.id,
-      `Registered student ${student.fullName} (${student.studentCode})${openingDueInvoice ? ` with opening due NPR ${openingDueInvoice.totalAmount}` : ''}.`,
+      `Registered student ${student.fullName} (${student.studentCode})${openingDueInvoice ? ` with opening due NPR ${openingDueInvoice.totalAmount}` : ''}${feePlan ? ` and annual fee NPR ${feePlan.annualTotalFee}` : ''}.`,
     );
     saveDb(db);
     res.status(201).json({
       student: { ...student, balance: getStudentBalance(db, student.id) },
       initialInvoice,
       openingDueInvoice,
+      feePlan,
     });
   });
 
@@ -1540,6 +1937,8 @@ async function startServer() {
       employmentType: z.enum(['Full-Time', 'Part-Time', 'Contract']).default('Full-Time'),
       basicSalary: z.number().min(0).default(0),
       allowances: z.number().min(0).default(0),
+      previousSalaryDue: z.number().min(0).optional().default(0),
+      openingAdvance: z.number().min(0).optional().default(0),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) { res.status(400).json({ error: 'Invalid employee details.' }); return; }
@@ -1554,9 +1953,303 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     };
     db.staff.unshift(employee);
+    if (parsed.data.previousSalaryDue > 0) {
+      const je = postJournalEntry(db, {
+        voucherType: 'Journal',
+        description: `Opening Salary Payable — ${employee.fullName} (${employee.employeeCode})`,
+        referenceModule: 'payroll',
+        referenceId: employee.id,
+        createdBy: req.authUser!.fullName,
+        lines: [
+          { accountId: 'acc-5001', debit: parsed.data.previousSalaryDue, credit: 0, memo: 'Opening salary due' },
+          { accountId: 'acc-2200', debit: 0, credit: parsed.data.previousSalaryDue, memo: employee.employeeCode },
+        ],
+      });
+      appendTeacherSalaryEntry(db, {
+        staffId: employee.id,
+        entryDateAd: employee.joiningDateAd,
+        entryDateBs: employee.joiningDateBs,
+        salaryMonth: 'Opening Balance',
+        entryType: 'PREVIOUS_DUE',
+        description: 'Previous Salary Due (Opening Balance)',
+        debit: 0,
+        credit: parsed.data.previousSalaryDue,
+        journalEntryId: je.id,
+        createdBy: req.authUser!.fullName,
+      });
+    }
     recordAudit(db, req.authUser!, 'staff', 'CREATE_EMPLOYEE', employee.id, `Added ${employee.kind} ${employee.fullName} (${employee.employeeCode}).`);
     saveDb(db);
-    res.status(201).json(employee);
+    res.status(201).json({ ...employee, salarySummary: computeTeacherPayable(db, employee.id) });
+  });
+
+  app.put('/api/staff/:id', requireAuth, requireModule('staff', 'edit'), (req: AuthedRequest, res) => {
+    const db = loadDb();
+    const st = db.staff.find((s) => s.id === req.params.id);
+    if (!st) { res.status(404).json({ error: 'Employee not found.' }); return; }
+    const prevSalary = st.basicSalary + st.allowances;
+    const editableStr = ['fullName', 'gender', 'dobBs', 'phone', 'email', 'address', 'photoUrl', 'qualification', 'specialization', 'department', 'position', 'employmentType', 'status'] as const;
+    for (const k of editableStr) {
+      if (k in req.body && typeof req.body[k] === 'string') {
+        (st as unknown as Record<string, unknown>)[k] = req.body[k];
+      }
+    }
+    if (typeof req.body.basicSalary === 'number' && req.body.basicSalary >= 0) st.basicSalary = req.body.basicSalary;
+    if (typeof req.body.allowances === 'number' && req.body.allowances >= 0) st.allowances = req.body.allowances;
+    const nextSalary = st.basicSalary + st.allowances;
+    recordAudit(db, req.authUser!, 'staff', 'UPDATE_EMPLOYEE', st.id, `Updated ${st.fullName} (${st.employeeCode}).`, {
+      previousValue: `Monthly Salary NPR ${prevSalary}`,
+      updatedValue: `Monthly Salary NPR ${nextSalary}`,
+    });
+    saveDb(db);
+    res.json({ ...st, salarySummary: computeTeacherPayable(db, st.id) });
+  });
+
+  // Accrue monthly salary (increases Salary Payable)
+  app.post('/api/staff/:id/accrue-salary', requireAuth, requireModule('payroll', 'create'), (req: AuthedRequest, res) => {
+    const schema = z.object({
+      salaryMonth: z.string().min(2).max(60),
+      amount: z.number().positive().optional(),
+      remarks: z.string().max(240).optional().default(''),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) { res.status(400).json({ error: 'Invalid salary accrual details.' }); return; }
+    const db = loadDb();
+    const st = db.staff.find((s) => s.id === req.params.id);
+    if (!st) { res.status(404).json({ error: 'Employee not found.' }); return; }
+    const amount = Math.round((parsed.data.amount ?? (st.basicSalary + st.allowances)) * 100) / 100;
+    if (amount <= 0) { res.status(400).json({ error: 'Salary amount must be greater than zero.' }); return; }
+    const dateAd = todayKathmanduAd();
+    const dateBs = todayKathmanduBs();
+    const je = postJournalEntry(db, {
+      voucherType: 'Payroll',
+      description: `Salary Accrued (${parsed.data.salaryMonth}) — ${st.fullName}`,
+      referenceModule: 'payroll',
+      referenceId: st.id,
+      createdBy: req.authUser!.fullName,
+      lines: [
+        { accountId: 'acc-5001', debit: amount, credit: 0, memo: parsed.data.salaryMonth },
+        { accountId: 'acc-2200', debit: 0, credit: amount, memo: st.employeeCode },
+      ],
+    });
+    const entry = appendTeacherSalaryEntry(db, {
+      staffId: st.id,
+      academicYearId: db.academicYears.find((a) => a.isCurrent)?.id,
+      entryDateAd: dateAd,
+      entryDateBs: dateBs,
+      salaryMonth: parsed.data.salaryMonth,
+      entryType: 'SALARY_EARNED',
+      description: `Monthly Salary Earned — ${parsed.data.salaryMonth}`,
+      monthlySalarySnapshot: amount,
+      debit: 0,
+      credit: amount,
+      remarks: parsed.data.remarks,
+      journalEntryId: je.id,
+      createdBy: req.authUser!.fullName,
+    });
+    recordAudit(db, req.authUser!, 'payroll', 'ACCRUE_SALARY', entry.id, `Accrued NPR ${amount} for ${st.fullName} (${parsed.data.salaryMonth}).`);
+    saveDb(db);
+    res.status(201).json({ entry, salarySummary: computeTeacherPayable(db, st.id) });
+  });
+
+  // PAY SALARY (supports partial, full, advance, adjustment, auto-accrual, voucher generation)
+  app.post('/api/staff/:id/pay-salary', requireAuth, requireModule('payroll', 'approve'), (req: AuthedRequest, res) => {
+    const schema = z.object({
+      salaryMonth: z.string().min(2).max(60),
+      paymentDateAd: z.string().optional(),
+      amountToPay: z.number().positive(),
+      advanceAmount: z.number().min(0).optional().default(0),
+      adjustmentAmount: z.number().optional().default(0),
+      adjustmentNote: z.string().max(160).optional().default(''),
+      paymentMethod: z.enum(['Cash', 'Bank Transfer', 'Online', 'Cheque']).default('Cash'),
+      accountId: z.string().default('acc-1001'),
+      referenceNo: z.string().max(80).optional().default(''),
+      remarks: z.string().max(300).optional().default(''),
+      isAdvance: z.boolean().optional().default(false),
+      accrueIfMissing: z.boolean().optional().default(true),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) { res.status(400).json({ error: 'Invalid salary payment details.' }); return; }
+    const db = loadDb();
+    const st = db.staff.find((s) => s.id === req.params.id);
+    if (!st) { res.status(404).json({ error: 'Employee not found.' }); return; }
+    const dateAd = parsed.data.paymentDateAd || todayKathmanduAd();
+    const dateBs = adToBs(dateAd) || todayKathmanduBs();
+    const monthlySalary = Math.round(((st.basicSalary || 0) + (st.allowances || 0)) * 100) / 100;
+    const prevSummary = computeTeacherPayable(db, st.id);
+    const currentAy = db.academicYears.find((a) => a.isCurrent);
+
+    // Auto-accrue monthly salary if requested, not an advance, and month not yet accrued
+    const alreadyAccrued = (db.teacherSalaryLedger || []).some(
+      (e) => e.staffId === st.id && e.entryType === 'SALARY_EARNED' && e.salaryMonth.toLowerCase() === parsed.data.salaryMonth.toLowerCase() && !e.isReversed,
+    );
+    if (parsed.data.accrueIfMissing && !parsed.data.isAdvance && !alreadyAccrued && monthlySalary > 0) {
+      const accJe = postJournalEntry(db, {
+        voucherType: 'Payroll',
+        description: `Salary Earned (${parsed.data.salaryMonth}) — ${st.fullName}`,
+        referenceModule: 'payroll',
+        referenceId: st.id,
+        entryDateAd: dateAd,
+        createdBy: req.authUser!.fullName,
+        lines: [
+          { accountId: 'acc-5001', debit: monthlySalary, credit: 0, memo: parsed.data.salaryMonth },
+          { accountId: 'acc-2200', debit: 0, credit: monthlySalary, memo: st.employeeCode },
+        ],
+      });
+      appendTeacherSalaryEntry(db, {
+        staffId: st.id,
+        academicYearId: currentAy?.id,
+        entryDateAd: dateAd,
+        entryDateBs: dateBs,
+        salaryMonth: parsed.data.salaryMonth,
+        entryType: 'SALARY_EARNED',
+        description: `Monthly Salary Earned — ${parsed.data.salaryMonth}`,
+        monthlySalarySnapshot: monthlySalary,
+        debit: 0,
+        credit: monthlySalary,
+        journalEntryId: accJe.id,
+        createdBy: req.authUser!.fullName,
+      });
+    }
+
+    // Optional adjustment entry (positive adds payable bonus; negative deducts)
+    if (parsed.data.adjustmentAmount !== 0) {
+      const adj = Math.round(parsed.data.adjustmentAmount * 100) / 100;
+      const isBonus = adj > 0;
+      const absAdj = Math.abs(adj);
+      const adjJe = postJournalEntry(db, {
+        voucherType: 'Journal',
+        description: `Salary Adjustment (${parsed.data.salaryMonth}) — ${st.fullName}: ${parsed.data.adjustmentNote || 'Adjustment'}`,
+        referenceModule: 'payroll',
+        referenceId: st.id,
+        entryDateAd: dateAd,
+        createdBy: req.authUser!.fullName,
+        lines: isBonus
+          ? [
+              { accountId: 'acc-5001', debit: absAdj, credit: 0, memo: 'Salary bonus/adjustment' },
+              { accountId: 'acc-2200', debit: 0, credit: absAdj, memo: st.employeeCode },
+            ]
+          : [
+              { accountId: 'acc-2200', debit: absAdj, credit: 0, memo: 'Salary deduction/adjustment' },
+              { accountId: 'acc-5001', debit: 0, credit: absAdj, memo: st.employeeCode },
+            ],
+      });
+      appendTeacherSalaryEntry(db, {
+        staffId: st.id,
+        academicYearId: currentAy?.id,
+        entryDateAd: dateAd,
+        entryDateBs: dateBs,
+        salaryMonth: parsed.data.salaryMonth,
+        entryType: 'ADJUSTMENT',
+        description: parsed.data.adjustmentNote || (isBonus ? 'Salary Bonus / Addition' : 'Salary Deduction'),
+        adjustmentAmount: adj,
+        debit: isBonus ? 0 : absAdj,
+        credit: isBonus ? absAdj : 0,
+        journalEntryId: adjJe.id,
+        createdBy: req.authUser!.fullName,
+      });
+    }
+
+    // Record actual Salary Payment or Advance (reduces payable, credits Cash/Bank)
+    const voucherNumber = nextDocNumber(db, 'SAL');
+    const payAmt = Math.round(parsed.data.amountToPay * 100) / 100;
+    const payJe = postJournalEntry(db, {
+      voucherType: 'Payroll',
+      description: `${parsed.data.isAdvance ? 'Salary Advance' : 'Salary Payment'} ${voucherNumber} — ${st.fullName} (${parsed.data.salaryMonth})`,
+      referenceModule: 'payroll',
+      referenceId: st.id,
+      entryDateAd: dateAd,
+      createdBy: req.authUser!.fullName,
+      lines: [
+        { accountId: 'acc-2200', debit: payAmt, credit: 0, memo: voucherNumber },
+        { accountId: parsed.data.accountId, debit: 0, credit: payAmt, memo: `${parsed.data.paymentMethod} ${parsed.data.referenceNo || ''}`.trim() },
+      ],
+    });
+    const entry = appendTeacherSalaryEntry(db, {
+      staffId: st.id,
+      academicYearId: currentAy?.id,
+      entryDateAd: dateAd,
+      entryDateBs: dateBs,
+      salaryMonth: parsed.data.salaryMonth,
+      entryType: parsed.data.isAdvance ? 'ADVANCE' : 'SALARY_PAYMENT',
+      voucherNumber,
+      description: `${parsed.data.isAdvance ? 'Salary Advance' : 'Salary Payment'} — ${parsed.data.salaryMonth}`,
+      monthlySalarySnapshot: monthlySalary,
+      previousDueSnapshot: prevSummary.remainingPayable,
+      advanceAmount: parsed.data.advanceAmount || (parsed.data.isAdvance ? payAmt : 0),
+      debit: payAmt,
+      credit: 0,
+      paymentMethod: parsed.data.paymentMethod,
+      accountId: parsed.data.accountId,
+      referenceNo: parsed.data.referenceNo,
+      remarks: parsed.data.remarks,
+      journalEntryId: payJe.id,
+      createdBy: req.authUser!.fullName,
+    });
+    const updatedSummary = computeTeacherPayable(db, st.id);
+    recordAudit(
+      db,
+      req.authUser!,
+      'payroll',
+      'PAY_SALARY',
+      entry.id,
+      `Paid NPR ${payAmt} to ${st.fullName} (${voucherNumber}, ${parsed.data.salaryMonth}). Remaining payable: NPR ${updatedSummary.remainingPayable}.`,
+      {
+        previousValue: `Payable NPR ${prevSummary.remainingPayable}`,
+        updatedValue: `Payable NPR ${updatedSummary.remainingPayable}`,
+        approvedBy: req.authUser!.fullName,
+      },
+    );
+    saveDb(db);
+    res.status(201).json({ entry, salarySummary: updatedSummary });
+  });
+
+  app.post('/api/teacher-salary/:id/reverse', requireAuth, requireModule('payroll', 'approve'), (req: AuthedRequest, res) => {
+    const db = loadDb();
+    const orig = (db.teacherSalaryLedger || []).find((e) => e.id === req.params.id);
+    if (!orig) { res.status(404).json({ error: 'Salary record not found.' }); return; }
+    if (orig.isReversed || orig.entryType === 'REVERSAL') {
+      res.status(400).json({ error: 'This salary transaction has already been reversed.' });
+      return;
+    }
+    const reason = String(req.body.reason || 'Authorized reversal').slice(0, 200);
+    const origJe = orig.journalEntryId ? db.journalEntries.find((j) => j.id === orig.journalEntryId) : null;
+    let revJeId: string | undefined;
+    if (origJe && origJe.status === 'Posted') {
+      const revJe = postJournalEntry(db, {
+        voucherType: 'Payroll',
+        description: `REVERSAL of ${origJe.voucherNumber}: ${reason}`,
+        referenceModule: 'payroll',
+        referenceId: orig.id,
+        reversalOfId: origJe.id,
+        createdBy: req.authUser!.fullName,
+        lines: origJe.lines.map((l) => ({ accountId: l.accountId, debit: l.credit, credit: l.debit, memo: `Rev: ${l.memo}` })),
+      });
+      origJe.status = 'Reversed';
+      revJeId = revJe.id;
+    }
+    orig.isReversed = true;
+    const revEntry = appendTeacherSalaryEntry(db, {
+      staffId: orig.staffId,
+      academicYearId: orig.academicYearId,
+      entryDateAd: todayKathmanduAd(),
+      entryDateBs: todayKathmanduBs(),
+      salaryMonth: orig.salaryMonth,
+      entryType: 'REVERSAL',
+      voucherNumber: orig.voucherNumber ? `REV-${orig.voucherNumber}` : undefined,
+      description: `Reversal of ${orig.description} — ${reason}`,
+      debit: orig.credit,
+      credit: orig.debit,
+      journalEntryId: revJeId,
+      reversalOfId: orig.id,
+      remarks: reason,
+      createdBy: req.authUser!.fullName,
+    });
+    recordAudit(db, req.authUser!, 'payroll', 'REVERSE_SALARY', revEntry.id, `Reversed salary entry ${orig.voucherNumber || orig.id}: ${reason}.`, {
+      approvedBy: req.authUser!.fullName,
+    });
+    saveDb(db);
+    res.json({ ok: true, reversal: revEntry, salarySummary: computeTeacherPayable(db, orig.staffId) });
   });
 
   app.post('/api/leaves', requireAuth, (req: AuthedRequest, res) => {
@@ -1997,16 +2690,31 @@ async function startServer() {
     });
     inv.journalEntryId = je.id;
     db.feeInvoices.unshift(inv);
+    appendStudentLedgerEntry(db, {
+      dateAd,
+      dateBs: inv.issueDateBs,
+      invoiceNumber: inv.invoiceNumber,
+      studentId: student.id,
+      academicYearId: inv.academicYearId,
+      particulars: inv.billingPeriod,
+      entryType: 'FEE_CHARGE',
+      debit: totalAmount,
+      credit: 0,
+      sourceId: inv.id,
+      createdBy: req.authUser!.fullName,
+    });
     recordAudit(db, req.authUser!, 'fees', 'CREATE_INVOICE', inv.id, `Created invoice ${inv.invoiceNumber} for ${student.fullName} (NPR ${totalAmount}).`);
     saveDb(db);
     res.status(201).json(inv);
   });
 
-  // Fee Payment (Supports full, partial, advance, multi-invoice allocation + Double-Entry Receipt)
+  // Fee Payment (Supports full, partial, advance, exam-linked, idempotency, multi-invoice allocation + Student Ledger)
   app.post('/api/fee-payments', requireAuth, requireModule('fees', 'create'), (req: AuthedRequest, res) => {
     const schema = z.object({
       studentId: z.string().min(1),
       invoiceId: z.string().optional(),
+      examinationId: z.string().optional(),
+      examName: z.string().optional(),
       amount: z.number().positive(),
       discount: z.number().min(0).default(0),
       paymentMethod: z.enum(['Cash', 'Bank Transfer', 'Online', 'Cheque']).default('Cash'),
@@ -2014,10 +2722,19 @@ async function startServer() {
       referenceNo: z.string().max(80).optional().default(''),
       remarks: z.string().max(300).optional().default(''),
       isAdvance: z.boolean().optional().default(false),
+      idempotencyKey: z.string().max(120).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) { res.status(400).json({ error: 'Invalid payment payload.' }); return; }
     const db = loadDb();
+    // Duplicate submission protection via idempotency key
+    if (parsed.data.idempotencyKey) {
+      const existing = db.feePayments.find((p) => p.idempotencyKey === parsed.data.idempotencyKey);
+      if (existing) {
+        res.status(200).json({ payment: existing, duplicatePrevented: true, balance: getStudentBalance(db, existing.studentId) });
+        return;
+      }
+    }
     const student = db.students.find((s) => s.id === parsed.data.studentId);
     if (!student) { res.status(404).json({ error: 'Student not found.' }); return; }
 
@@ -2043,19 +2760,47 @@ async function startServer() {
       }
     }
 
+    // Update student's exam installment progress if a fee plan exists
+    const currentAyId = student.academicYearId || db.academicYears.find((a) => a.isCurrent)?.id || 'ay-current';
+    const plan = (db.studentFeePlans || []).find((pl) => pl.studentId === student.id && pl.academicYearId === currentAyId);
+    if (plan && !parsed.data.isAdvance) {
+      let instRemain = parsed.data.amount + parsed.data.discount;
+      const ordered = [...plan.installments].sort((a, b) => a.order - b.order);
+      const targetFirst = parsed.data.examinationId
+        ? ordered.find((i) => i.examConfigId === parsed.data.examinationId)
+        : undefined;
+      const sequence = targetFirst ? [targetFirst, ...ordered.filter((i) => i !== targetFirst)] : ordered;
+      for (const inst of sequence) {
+        if (instRemain <= 0.009) break;
+        const due = Math.max(0, Math.round((inst.amount - inst.paidAmount) * 100) / 100);
+        if (due <= 0) continue;
+        const apply = Math.min(due, instRemain);
+        inst.paidAmount = Math.round((inst.paidAmount + apply) * 100) / 100;
+        inst.status = inst.paidAmount + 0.01 >= inst.amount ? 'Paid' : 'Partial';
+        instRemain = Math.round((instRemain - apply) * 100) / 100;
+      }
+      plan.updatedAt = new Date().toISOString();
+    }
+
     const receiptNumber = nextDocNumber(db, 'RCP');
+    const dateAd = todayKathmanduAd();
+    const dateBs = todayKathmanduBs();
     const payment = {
       id: crypto.randomUUID(),
       receiptNumber,
       studentId: student.id,
+      academicYearId: currentAyId,
+      examinationId: parsed.data.examinationId,
+      examName: parsed.data.examName,
       invoiceIds: allocatedIds,
       amount: parsed.data.amount,
       discount: parsed.data.discount,
       paymentMethod: parsed.data.paymentMethod,
       accountId: parsed.data.accountId,
-      paymentDateAd: todayKathmanduAd(),
-      paymentDateBs: todayKathmanduBs(),
+      paymentDateAd: dateAd,
+      paymentDateBs: dateBs,
       isAdvance: parsed.data.isAdvance || allocatedIds.length === 0,
+      idempotencyKey: parsed.data.idempotencyKey,
       referenceNo: parsed.data.referenceNo,
       remarks: parsed.data.remarks,
       receivedBy: req.authUser!.fullName,
@@ -2077,9 +2822,767 @@ async function startServer() {
     });
     (payment as { journalEntryId?: string }).journalEntryId = je.id;
     db.feePayments.unshift(payment);
-    recordAudit(db, req.authUser!, 'fees', 'RECEIVE_PAYMENT', payment.id, `Received NPR ${payment.amount} from ${student.fullName} (${receiptNumber}).`);
+
+    // Record separate ledger rows for Payment and Discount
+    appendStudentLedgerEntry(db, {
+      dateAd,
+      dateBs,
+      invoiceNumber: receiptNumber,
+      studentId: student.id,
+      academicYearId: currentAyId,
+      examinationId: parsed.data.examinationId,
+      examName: parsed.data.examName,
+      particulars: payment.isAdvance
+        ? `Advance Fee Payment (${payment.paymentMethod})`
+        : `Fee Payment Received${parsed.data.examName ? ` — ${parsed.data.examName}` : ''}`,
+      entryType: payment.isAdvance ? 'ADVANCE' : 'PAYMENT',
+      debit: 0,
+      credit: payment.amount,
+      paymentMethod: payment.paymentMethod,
+      referenceNo: payment.referenceNo || receiptNumber,
+      sourceId: payment.id,
+      createdBy: req.authUser!.fullName,
+    });
+    if (payment.discount > 0) {
+      appendStudentLedgerEntry(db, {
+        dateAd,
+        dateBs,
+        invoiceNumber: receiptNumber,
+        studentId: student.id,
+        academicYearId: currentAyId,
+        examinationId: parsed.data.examinationId,
+        examName: parsed.data.examName,
+        particulars: 'Fee Payment Discount',
+        entryType: 'DISCOUNT',
+        debit: 0,
+        credit: payment.discount,
+        paymentMethod: 'Discount',
+        referenceNo: receiptNumber,
+        sourceId: payment.id,
+        createdBy: req.authUser!.fullName,
+      });
+    }
+
+    const newBalance = getStudentBalance(db, student.id);
+    recordAudit(db, req.authUser!, 'fees', 'RECEIVE_PAYMENT', payment.id, `Received NPR ${payment.amount} from ${student.fullName} (${receiptNumber}).`, {
+      updatedValue: `Balance NPR ${newBalance}`,
+    });
     saveDb(db);
-    res.status(201).json({ payment, balance: getStudentBalance(db, student.id) });
+    res.status(201).json({ payment, balance: newBalance });
+  });
+
+  // Authorized Fee Payment Reversal (never deletes historical record)
+  app.post('/api/fee-payments/:id/reverse', requireAuth, requireModule('fees', 'approve'), (req: AuthedRequest, res) => {
+    const db = loadDb();
+    const orig = db.feePayments.find((p) => p.id === req.params.id);
+    if (!orig) { res.status(404).json({ error: 'Payment not found.' }); return; }
+    if (orig.isReversed) { res.status(400).json({ error: 'Payment is already reversed.' }); return; }
+    const reason = String(req.body.reason || 'Authorized reversal').slice(0, 200);
+    // Reverse journal entry
+    const origJe = orig.journalEntryId ? db.journalEntries.find((j) => j.id === orig.journalEntryId) : null;
+    if (origJe && origJe.status === 'Posted') {
+      postJournalEntry(db, {
+        voucherType: 'Refund',
+        description: `REVERSAL of ${orig.receiptNumber}: ${reason}`,
+        referenceModule: 'fees',
+        referenceId: orig.id,
+        reversalOfId: origJe.id,
+        createdBy: req.authUser!.fullName,
+        lines: origJe.lines.map((l) => ({ accountId: l.accountId, debit: l.credit, credit: l.debit, memo: `Rev: ${l.memo}` })),
+      });
+      origJe.status = 'Reversed';
+    }
+    // Restore invoice paidAmount
+    let restoreAmt = orig.amount + orig.discount;
+    for (const invId of orig.invoiceIds) {
+      if (restoreAmt <= 0.009) break;
+      const inv = db.feeInvoices.find((i) => i.id === invId);
+      if (!inv) continue;
+      const take = Math.min(inv.paidAmount, restoreAmt);
+      inv.paidAmount = Math.round((inv.paidAmount - take) * 100) / 100;
+      inv.status = inv.paidAmount <= 0.01 ? 'Unpaid' : inv.paidAmount + 0.01 >= inv.totalAmount ? 'Paid' : 'Partial';
+      restoreAmt = Math.round((restoreAmt - take) * 100) / 100;
+    }
+    orig.isReversed = true;
+    const revPay = {
+      id: crypto.randomUUID(),
+      receiptNumber: `REV-${orig.receiptNumber}`,
+      studentId: orig.studentId,
+      academicYearId: orig.academicYearId,
+      invoiceIds: orig.invoiceIds,
+      amount: orig.amount,
+      discount: 0,
+      paymentMethod: orig.paymentMethod,
+      accountId: orig.accountId,
+      paymentDateAd: todayKathmanduAd(),
+      paymentDateBs: todayKathmanduBs(),
+      isAdvance: false,
+      isRefund: true,
+      reversalOfId: orig.id,
+      referenceNo: orig.receiptNumber,
+      remarks: reason,
+      receivedBy: req.authUser!.fullName,
+      createdAt: new Date().toISOString(),
+    };
+    db.feePayments.unshift(revPay);
+    appendStudentLedgerEntry(db, {
+      dateAd: todayKathmanduAd(),
+      dateBs: todayKathmanduBs(),
+      invoiceNumber: revPay.receiptNumber,
+      studentId: orig.studentId,
+      academicYearId: orig.academicYearId || 'ay-current',
+      particulars: `Reversal of ${orig.receiptNumber} — ${reason}`,
+      entryType: 'REVERSAL',
+      debit: orig.amount + orig.discount,
+      credit: 0,
+      sourceId: revPay.id,
+      reversalOfId: orig.id,
+      createdBy: req.authUser!.fullName,
+    });
+    recordAudit(db, req.authUser!, 'fees', 'REVERSE_PAYMENT', revPay.id, `Reversed receipt ${orig.receiptNumber}: ${reason}.`, {
+      approvedBy: req.authUser!.fullName,
+    });
+    saveDb(db);
+    res.json({ ok: true, reversal: revPay, balance: getStudentBalance(db, orig.studentId) });
+  });
+
+  // ========================================================================
+  // ACADEMIC YEARS & DYNAMIC EXAMINATION CONFIGURATION
+  // ========================================================================
+  app.post('/api/academic-years', requireAuth, requireModule('settings', 'manageSettings'), (req: AuthedRequest, res) => {
+    const schema = z.object({
+      name: z.string().min(2).max(40),
+      startDateAd: z.string().optional().default(''),
+      endDateAd: z.string().optional().default(''),
+      startDateBs: z.string().optional().default(''),
+      endDateBs: z.string().optional().default(''),
+      setCurrent: z.boolean().optional().default(true),
+      examConfigs: z.array(z.object({
+        id: z.string().optional(),
+        name: z.string().min(1).max(120),
+        order: z.number().int().min(1).max(20),
+        startDateAd: z.string().optional().default(''),
+        endDateAd: z.string().optional().default(''),
+        startDateBs: z.string().optional().default(''),
+        endDateBs: z.string().optional().default(''),
+        resultPublishDateAd: z.string().optional().default(''),
+        resultPublishDateBs: z.string().optional().default(''),
+        status: z.enum(['Scheduled', 'Ongoing', 'Completed', 'Published']).optional().default('Scheduled'),
+      })).optional().default([]),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) { res.status(400).json({ error: 'Invalid academic year details.' }); return; }
+    const db = loadDb();
+    if (db.academicYears.some((a) => a.name.toLowerCase() === parsed.data.name.trim().toLowerCase())) {
+      res.status(409).json({ error: 'An academic year with this name already exists.' });
+      return;
+    }
+    const ayStartPair = resolveDatePair(parsed.data.startDateAd, parsed.data.startDateBs);
+    const ayEndPair = resolveDatePair(parsed.data.endDateAd, parsed.data.endDateBs);
+    if (!ayStartPair.ad || !ayEndPair.ad) {
+      res.status(400).json({ error: 'Academic year start and end dates are required.' });
+      return;
+    }
+    if (parsed.data.setCurrent) {
+      for (const ay of db.academicYears) ay.isCurrent = false;
+    }
+    const newAy = {
+      id: `ay-${crypto.randomUUID().slice(0, 8)}`,
+      name: parsed.data.name.trim(),
+      startDateAd: ayStartPair.ad,
+      endDateAd: ayEndPair.ad,
+      startDateBs: ayStartPair.bs,
+      endDateBs: ayEndPair.bs,
+      isCurrent: parsed.data.setCurrent,
+      isArchived: false,
+      examConfigs: parsed.data.examConfigs.map((cfg, idx) => {
+        const sPair = resolveDatePair(cfg.startDateAd, cfg.startDateBs);
+        const ePair = resolveDatePair(cfg.endDateAd, cfg.endDateBs);
+        const rPair = resolveDatePair(cfg.resultPublishDateAd, cfg.resultPublishDateBs);
+        return {
+          id: cfg.id || `excfg-${crypto.randomUUID().slice(0, 8)}`,
+          name: cfg.name.trim(),
+          order: cfg.order || idx + 1,
+          startDateAd: sPair.ad,
+          endDateAd: ePair.ad,
+          startDateBs: sPair.bs,
+          endDateBs: ePair.bs,
+          resultPublishDateAd: rPair.ad,
+          resultPublishDateBs: rPair.bs,
+          status: cfg.status || 'Scheduled',
+        };
+      }),
+    };
+    db.academicYears.push(newAy);
+    recordAudit(db, req.authUser!, 'settings', 'CREATE_ACADEMIC_YEAR', newAy.id, `Created academic year ${newAy.name} with ${newAy.examConfigs.length} examination(s).`);
+    saveDb(db);
+    res.status(201).json(newAy);
+  });
+
+  app.put('/api/academic-years/:id', requireAuth, requireModule('settings', 'manageSettings'), (req: AuthedRequest, res) => {
+    const db = loadDb();
+    const ay = db.academicYears.find((a) => a.id === req.params.id);
+    if (!ay) { res.status(404).json({ error: 'Academic year not found.' }); return; }
+    if (typeof req.body.name === 'string' && req.body.name.trim()) ay.name = req.body.name.trim();
+    if ((typeof req.body.startDateAd === 'string' && req.body.startDateAd) || (typeof req.body.startDateBs === 'string' && req.body.startDateBs)) {
+      const sPair = resolveDatePair(String(req.body.startDateAd || ''), String(req.body.startDateBs || ''));
+      if (sPair.ad) ay.startDateAd = sPair.ad;
+      if (sPair.bs) ay.startDateBs = sPair.bs;
+    }
+    if ((typeof req.body.endDateAd === 'string' && req.body.endDateAd) || (typeof req.body.endDateBs === 'string' && req.body.endDateBs)) {
+      const ePair = resolveDatePair(String(req.body.endDateAd || ''), String(req.body.endDateBs || ''));
+      if (ePair.ad) ay.endDateAd = ePair.ad;
+      if (ePair.bs) ay.endDateBs = ePair.bs;
+    }
+    if (req.body.setCurrent === true) {
+      for (const item of db.academicYears) item.isCurrent = item.id === ay.id;
+    }
+    recordAudit(db, req.authUser!, 'settings', 'UPDATE_ACADEMIC_YEAR', ay.id, `Updated academic year ${ay.name}.`);
+    saveDb(db);
+    res.json(ay);
+  });
+
+  app.put('/api/academic-years/:id/exams', requireAuth, requireModule('settings', 'manageSettings'), (req: AuthedRequest, res) => {
+    const schema = z.object({
+      examConfigs: z.array(z.object({
+        id: z.string().optional(),
+        name: z.string().min(1).max(120),
+        order: z.number().int().min(1).max(20),
+        startDateAd: z.string().optional().default(''),
+        endDateAd: z.string().optional().default(''),
+        startDateBs: z.string().optional().default(''),
+        endDateBs: z.string().optional().default(''),
+        resultPublishDateAd: z.string().optional().default(''),
+        resultPublishDateBs: z.string().optional().default(''),
+        status: z.enum(['Scheduled', 'Ongoing', 'Completed', 'Published']).optional().default('Scheduled'),
+      })).min(1, 'Configure at least one examination.'),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid exam configuration.' });
+      return;
+    }
+    const db = loadDb();
+    const ay = db.academicYears.find((a) => a.id === req.params.id);
+    if (!ay) { res.status(404).json({ error: 'Academic year not found.' }); return; }
+    const nextIds = new Set(parsed.data.examConfigs.map((c) => c.id).filter(Boolean));
+    // Protect used exams from deletion
+    for (const existing of ay.examConfigs || []) {
+      if (!nextIds.has(existing.id)) {
+        const usedInPayments = (db.studentFeePlans || []).some((p) =>
+          p.academicYearId === ay.id && p.installments.some((i) => i.examConfigId === existing.id && i.paidAmount > 0),
+        );
+        if (usedInPayments) {
+          res.status(400).json({ error: `Cannot remove "${existing.name}" because fee payments are recorded against it.` });
+          return;
+        }
+      }
+    }
+    const prevCount = ay.examConfigs?.length || 0;
+    ay.examConfigs = parsed.data.examConfigs
+      .map((cfg, idx) => {
+        const sPair = resolveDatePair(cfg.startDateAd, cfg.startDateBs);
+        const ePair = resolveDatePair(cfg.endDateAd, cfg.endDateBs);
+        const rPair = resolveDatePair(cfg.resultPublishDateAd, cfg.resultPublishDateBs);
+        return {
+          id: cfg.id || `excfg-${crypto.randomUUID().slice(0, 8)}`,
+          name: cfg.name.trim(),
+          order: cfg.order || idx + 1,
+          startDateAd: sPair.ad,
+          endDateAd: ePair.ad,
+          startDateBs: sPair.bs,
+          endDateBs: ePair.bs,
+          resultPublishDateAd: rPair.ad,
+          resultPublishDateBs: rPair.bs,
+          status: cfg.status || 'Scheduled',
+        };
+      })
+      .sort((a, b) => a.order - b.order);
+    recordAudit(db, req.authUser!, 'settings', 'UPDATE_EXAM_CONFIGS', ay.id, `Updated exam configuration for ${ay.name} (${ay.examConfigs.length} exams).`, {
+      previousValue: `${prevCount} examinations`,
+      updatedValue: `${ay.examConfigs.length} examinations`,
+    });
+    saveDb(db);
+    res.json(ay);
+  });
+
+  // ========================================================================
+  // STUDENT ANNUAL FEE PLAN & INDIVIDUAL LEDGER ADJUSTMENTS
+  // ========================================================================
+  app.put('/api/students/:id/fee-plan', requireAuth, requireModule('fees', 'edit'), (req: AuthedRequest, res) => {
+    const schema = z.object({
+      academicYearId: z.string().optional(),
+      annualTotalFee: z.number().min(0).max(5_000_000),
+      previousYearDue: z.number().min(0).max(5_000_000).optional().default(0),
+      discount: z.number().min(0).max(5_000_000).optional().default(0),
+      adjustmentAmount: z.number().optional().default(0),
+      adjustmentNote: z.string().max(240).optional().default(''),
+      installments: z.array(z.object({
+        id: z.string(),
+        examConfigId: z.string(),
+        examName: z.string().min(1),
+        order: z.number().int().min(1),
+        amount: z.number().min(0),
+        paidAmount: z.number().min(0).optional().default(0),
+        dueDateAd: z.string().optional(),
+        dueDateBs: z.string().optional(),
+        status: z.enum(['Paid', 'Unpaid', 'Partial', 'Overdue', 'Pending']).optional().default('Unpaid'),
+      })).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) { res.status(400).json({ error: 'Invalid annual fee plan.' }); return; }
+    const db = loadDb();
+    const student = db.students.find((s) => s.id === req.params.id);
+    if (!student) { res.status(404).json({ error: 'Student not found.' }); return; }
+    if (!db.studentFeePlans) db.studentFeePlans = [];
+    const ayId = parsed.data.academicYearId || student.academicYearId || db.academicYears.find((a) => a.isCurrent)?.id || 'ay-current';
+    const ay = db.academicYears.find((a) => a.id === ayId);
+    const netAnnual = Math.max(0, Math.round((parsed.data.annualTotalFee - parsed.data.discount + parsed.data.adjustmentAmount) * 100) / 100);
+    const netWithPrevDue = Math.max(0, Math.round((netAnnual + parsed.data.previousYearDue) * 100) / 100);
+    const nextInstallments = parsed.data.installments && parsed.data.installments.length > 0
+      ? parsed.data.installments.map((inst) => ({
+          ...inst,
+          status: (inst.paidAmount >= inst.amount && inst.amount > 0 ? 'Paid' : inst.paidAmount > 0 ? 'Partial' : inst.status) as 'Paid' | 'Unpaid' | 'Partial' | 'Overdue' | 'Pending',
+        }))
+      : generateExamInstallments(parsed.data.annualTotalFee, parsed.data.discount, parsed.data.adjustmentAmount, ay?.examConfigs || [], parsed.data.previousYearDue);
+
+    const instTotal = Math.round(nextInstallments.reduce((s, i) => s + i.amount, 0) * 100) / 100;
+    const matchesWithPrev = Math.abs(instTotal - netWithPrevDue) <= 0.05;
+    const matchesAnnualOnly = Math.abs(instTotal - netAnnual) <= 0.05;
+    if (nextInstallments.length > 0 && !matchesWithPrev && !matchesAnnualOnly && !parsed.data.adjustmentNote.trim()) {
+      res.status(400).json({ error: `Installments total (NPR ${instTotal}) must equal Annual + Previous Due (NPR ${netWithPrevDue}) unless an adjustment note is provided.` });
+      return;
+    }
+
+    const existing = db.studentFeePlans.find((p) => p.studentId === student.id && p.academicYearId === ayId);
+    const prevValue = existing ? `Annual NPR ${existing.annualTotalFee}` : 'None';
+    if (existing) {
+      // Preserve paidAmount on matching installments
+      const merged = nextInstallments.map((ni) => {
+        const old = existing.installments.find((oi) => oi.examConfigId === ni.examConfigId);
+        const paidAmount = Math.max(ni.paidAmount || 0, old?.paidAmount || 0);
+        return {
+          ...ni,
+          paidAmount,
+          status: (paidAmount >= ni.amount && ni.amount > 0 ? 'Paid' : paidAmount > 0 ? 'Partial' : ni.status) as 'Paid' | 'Unpaid' | 'Partial' | 'Overdue' | 'Pending',
+        };
+      });
+      existing.annualTotalFee = parsed.data.annualTotalFee;
+      existing.previousYearDue = parsed.data.previousYearDue;
+      existing.discount = parsed.data.discount;
+      existing.adjustmentAmount = parsed.data.adjustmentAmount;
+      existing.adjustmentNote = parsed.data.adjustmentNote;
+      existing.installments = merged;
+      existing.updatedAt = new Date().toISOString();
+    } else {
+      const created: StudentFeePlan = {
+        id: crypto.randomUUID(),
+        studentId: student.id,
+        academicYearId: ayId,
+        annualTotalFee: parsed.data.annualTotalFee,
+        previousYearDue: parsed.data.previousYearDue,
+        discount: parsed.data.discount,
+        adjustmentAmount: parsed.data.adjustmentAmount,
+        adjustmentNote: parsed.data.adjustmentNote,
+        installments: nextInstallments,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      db.studentFeePlans.push(created);
+    }
+
+    // If student has no annual fee invoice yet for this year, record ledger charge + invoice
+    const hasYearPlanInv = db.feeInvoices.some((i) => i.studentId === student.id && i.idempotencyKey === `${student.id}:annual:${ayId}`);
+    if (!hasYearPlanInv && parsed.data.annualTotalFee > 0) {
+      const invNo = nextDocNumber(db, 'INV');
+      const dateAd = todayKathmanduAd();
+      const dateBs = todayKathmanduBs();
+      const annualInv: FeeInvoice = {
+        id: crypto.randomUUID(),
+        invoiceNumber: invNo,
+        studentId: student.id,
+        academicYearId: ayId,
+        classId: student.classId,
+        billingPeriod: `Annual Fee (${ay?.name || currentBsYear()})`,
+        idempotencyKey: `${student.id}:annual:${ayId}`,
+        issueDateAd: dateAd,
+        issueDateBs: dateBs,
+        dueDateAd: dateAd,
+        dueDateBs: dateBs,
+        items: [{ categoryId: 'annual-plan', name: `Annual Fee Plan (${ay?.name || ''})`, amount: parsed.data.annualTotalFee }],
+        subtotal: parsed.data.annualTotalFee,
+        discount: parsed.data.discount,
+        fine: 0,
+        totalAmount: netAnnual,
+        paidAmount: 0,
+        status: 'Unpaid',
+        createdAt: new Date().toISOString(),
+      };
+      const je = postJournalEntry(db, {
+        voucherType: 'Journal',
+        description: `Annual Fee Plan ${invNo} — ${student.fullName}`,
+        referenceModule: 'fees',
+        referenceId: annualInv.id,
+        createdBy: req.authUser!.fullName,
+        lines: [
+          { accountId: 'acc-1100', debit: netAnnual, credit: 0, memo: invNo },
+          ...(parsed.data.discount > 0 ? [{ accountId: 'acc-5050', debit: parsed.data.discount, credit: 0, memo: 'Fee discount' }] : []),
+          { accountId: 'acc-4001', debit: 0, credit: parsed.data.annualTotalFee, memo: annualInv.billingPeriod },
+        ],
+      });
+      annualInv.journalEntryId = je.id;
+      db.feeInvoices.unshift(annualInv);
+      appendStudentLedgerEntry(db, {
+        dateAd,
+        dateBs,
+        invoiceNumber: invNo,
+        studentId: student.id,
+        academicYearId: ayId,
+        particulars: `Annual Fee Charged (${ay?.name || ''})`,
+        entryType: 'FEE_CHARGE',
+        debit: parsed.data.annualTotalFee,
+        credit: 0,
+        sourceId: annualInv.id,
+        createdBy: req.authUser!.fullName,
+      });
+      if (parsed.data.discount > 0) {
+        appendStudentLedgerEntry(db, {
+          dateAd,
+          dateBs,
+          invoiceNumber: invNo,
+          studentId: student.id,
+          academicYearId: ayId,
+          particulars: 'Annual Fee Discount',
+          entryType: 'DISCOUNT',
+          debit: 0,
+          credit: parsed.data.discount,
+          sourceId: annualInv.id,
+          createdBy: req.authUser!.fullName,
+        });
+      }
+    }
+
+    const updatedPlan = db.studentFeePlans.find((p) => p.studentId === student.id && p.academicYearId === ayId);
+    recordAudit(db, req.authUser!, 'fees', 'UPDATE_FEE_PLAN', student.id, `Updated annual fee plan for ${student.fullName} (NPR ${parsed.data.annualTotalFee}).`, {
+      previousValue: prevValue,
+      updatedValue: `Annual NPR ${parsed.data.annualTotalFee} (${nextInstallments.length} installments)`,
+    });
+    saveDb(db);
+    res.json({ plan: updatedPlan, balance: getStudentBalance(db, student.id) });
+  });
+
+  app.post('/api/students/:id/ledger-adjustment', requireAuth, requireModule('fees', 'approve'), (req: AuthedRequest, res) => {
+    const schema = z.object({
+      entryType: z.enum(['DISCOUNT', 'ADJUSTMENT', 'PREVIOUS_DUE']),
+      amount: z.number().positive(),
+      direction: z.enum(['debit', 'credit']).default('credit'),
+      particulars: z.string().min(2).max(200),
+      examName: z.string().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) { res.status(400).json({ error: 'Invalid ledger adjustment.' }); return; }
+    const db = loadDb();
+    const student = db.students.find((s) => s.id === req.params.id);
+    if (!student) { res.status(404).json({ error: 'Student not found.' }); return; }
+    const amt = Math.round(parsed.data.amount * 100) / 100;
+    const isDebit = parsed.data.entryType === 'PREVIOUS_DUE' || parsed.data.direction === 'debit';
+    const refNo = nextDocNumber(db, 'ADJ');
+    postJournalEntry(db, {
+      voucherType: 'Journal',
+      description: `${parsed.data.entryType} ${refNo} — ${student.fullName}: ${parsed.data.particulars}`,
+      referenceModule: 'fees',
+      referenceId: student.id,
+      createdBy: req.authUser!.fullName,
+      lines: isDebit
+        ? [
+            { accountId: 'acc-1100', debit: amt, credit: 0, memo: refNo },
+            { accountId: 'acc-4001', debit: 0, credit: amt, memo: parsed.data.particulars },
+          ]
+        : [
+            { accountId: 'acc-5050', debit: amt, credit: 0, memo: parsed.data.particulars },
+            { accountId: 'acc-1100', debit: 0, credit: amt, memo: refNo },
+          ],
+    });
+    const entry = appendStudentLedgerEntry(db, {
+      dateAd: todayKathmanduAd(),
+      dateBs: todayKathmanduBs(),
+      invoiceNumber: refNo,
+      studentId: student.id,
+      academicYearId: student.academicYearId,
+      examName: parsed.data.examName,
+      particulars: parsed.data.particulars,
+      entryType: parsed.data.entryType,
+      debit: isDebit ? amt : 0,
+      credit: isDebit ? 0 : amt,
+      referenceNo: refNo,
+      createdBy: req.authUser!.fullName,
+    });
+    recordAudit(db, req.authUser!, 'fees', 'LEDGER_ADJUSTMENT', entry.id, `${parsed.data.entryType} NPR ${amt} for ${student.fullName}.`, {
+      approvedBy: req.authUser!.fullName,
+    });
+    saveDb(db);
+    res.status(201).json({ entry });
+  });
+
+  // ========================================================================
+  // FAMILY & SIBLING ACCOUNTS (INDIVIDUAL STUDENT LEDGERS NEVER MERGED)
+  // ========================================================================
+  app.post('/api/families', requireAuth, requireModule('families', 'create'), (req: AuthedRequest, res) => {
+    const schema = z.object({
+      parentName: z.string().min(2).max(120),
+      contactNumber: z.string().min(5).max(40),
+      email: z.string().max(120).optional().default(''),
+      address: z.string().max(240).optional().default(''),
+      studentIds: z.array(z.string()).min(1, 'Link at least one student to this family.'),
+      notes: z.string().max(300).optional().default(''),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) { res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid family details.' }); return; }
+    const db = loadDb();
+    if (!db.families) db.families = [];
+    const validIds = Array.from(new Set(parsed.data.studentIds.filter((id) => db.students.some((s) => s.id === id))));
+    const now = new Date().toISOString();
+    const family: FamilyAccount = {
+      id: crypto.randomUUID(),
+      familyCode: nextDocNumber(db, 'FAM'),
+      parentName: parsed.data.parentName.trim(),
+      contactNumber: parsed.data.contactNumber.trim(),
+      email: parsed.data.email.trim(),
+      address: parsed.data.address.trim(),
+      studentIds: validIds,
+      notes: parsed.data.notes.trim(),
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.families.unshift(family);
+    // Keep sibling links bidirectional (capped at 5 others)
+    for (const sid of validIds) {
+      const st = db.students.find((x) => x.id === sid);
+      if (st) {
+        st.siblingIds = Array.from(new Set([...(st.siblingIds || []), ...validIds.filter((x) => x !== sid)])).slice(0, 5);
+      }
+    }
+    recordAudit(db, req.authUser!, 'families', 'CREATE_FAMILY', family.id, `Created family ${family.familyCode} (${family.parentName}) with ${validIds.length} child(ren).`);
+    saveDb(db);
+    res.status(201).json(family);
+  });
+
+  app.put('/api/families/:id', requireAuth, requireModule('families', 'edit'), (req: AuthedRequest, res) => {
+    const db = loadDb();
+    if (!db.families) db.families = [];
+    const family = db.families.find((f) => f.id === req.params.id);
+    if (!family) { res.status(404).json({ error: 'Family account not found.' }); return; }
+    if (typeof req.body.parentName === 'string' && req.body.parentName.trim()) family.parentName = req.body.parentName.trim();
+    if (typeof req.body.contactNumber === 'string') family.contactNumber = req.body.contactNumber.trim();
+    if (typeof req.body.email === 'string') family.email = req.body.email.trim();
+    if (typeof req.body.address === 'string') family.address = req.body.address.trim();
+    if (typeof req.body.notes === 'string') family.notes = req.body.notes.trim();
+    if (Array.isArray(req.body.studentIds)) {
+      const validIds = Array.from(new Set((req.body.studentIds as string[]).filter((id) => db.students.some((s) => s.id === id))));
+      family.studentIds = validIds;
+      for (const sid of validIds) {
+        const st = db.students.find((x) => x.id === sid);
+        if (st) {
+          st.siblingIds = Array.from(new Set([...(st.siblingIds || []), ...validIds.filter((x) => x !== sid)])).slice(0, 5);
+        }
+      }
+    }
+    family.updatedAt = new Date().toISOString();
+    recordAudit(db, req.authUser!, 'families', 'UPDATE_FAMILY', family.id, `Updated family ${family.familyCode} (${family.parentName}).`);
+    saveDb(db);
+    res.json(family);
+  });
+
+  app.post('/api/families/:id/collect', requireAuth, requireModule('fees', 'create'), (req: AuthedRequest, res) => {
+    const schema = z.object({
+      paymentMethod: z.enum(['Cash', 'Bank Transfer', 'Online', 'Cheque']).default('Cash'),
+      accountId: z.string().default('acc-1001'),
+      referenceNo: z.string().max(80).optional().default(''),
+      remarks: z.string().max(300).optional().default(''),
+      allocations: z.array(z.object({
+        studentId: z.string().min(1),
+        amount: z.number().min(0),
+        discount: z.number().min(0).optional().default(0),
+        examName: z.string().optional(),
+      })).min(1),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) { res.status(400).json({ error: 'Invalid family payment allocation.' }); return; }
+    const db = loadDb();
+    const family = (db.families || []).find((f) => f.id === req.params.id);
+    if (!family) { res.status(404).json({ error: 'Family not found.' }); return; }
+    const activeAllocations = parsed.data.allocations.filter((a) => a.amount > 0);
+    if (activeAllocations.length === 0) {
+      res.status(400).json({ error: 'Enter a payment amount for at least one child.' });
+      return;
+    }
+    const createdReceipts: unknown[] = [];
+    const dateAd = todayKathmanduAd();
+    const dateBs = todayKathmanduBs();
+    for (const alloc of activeAllocations) {
+      const student = db.students.find((s) => s.id === alloc.studentId);
+      if (!student) continue;
+      let remaining = alloc.amount + (alloc.discount || 0);
+      const allocatedIds: string[] = [];
+      const openInvs = db.feeInvoices
+        .filter((i) => i.studentId === student.id && i.status !== 'Paid')
+        .sort((a, b) => a.issueDateAd.localeCompare(b.issueDateAd));
+      for (const inv of openInvs) {
+        if (remaining <= 0.009) break;
+        const due = Math.round((inv.totalAmount - inv.paidAmount) * 100) / 100;
+        if (due <= 0) continue;
+        const apply = Math.min(due, remaining);
+        inv.paidAmount = Math.round((inv.paidAmount + apply) * 100) / 100;
+        inv.status = inv.paidAmount + 0.01 >= inv.totalAmount ? 'Paid' : 'Partial';
+        remaining = Math.round((remaining - apply) * 100) / 100;
+        allocatedIds.push(inv.id);
+      }
+      const receiptNumber = nextDocNumber(db, 'RCP');
+      const payment = {
+        id: crypto.randomUUID(),
+        receiptNumber,
+        studentId: student.id,
+        academicYearId: student.academicYearId,
+        examName: alloc.examName,
+        familyId: family.id,
+        invoiceIds: allocatedIds,
+        amount: alloc.amount,
+        discount: alloc.discount || 0,
+        paymentMethod: parsed.data.paymentMethod,
+        accountId: parsed.data.accountId,
+        paymentDateAd: dateAd,
+        paymentDateBs: dateBs,
+        isAdvance: allocatedIds.length === 0,
+        referenceNo: parsed.data.referenceNo || family.familyCode,
+        remarks: parsed.data.remarks || `Family payment (${family.parentName})`,
+        receivedBy: req.authUser!.fullName,
+        createdAt: new Date().toISOString(),
+      };
+      const creditAccount = payment.isAdvance ? 'acc-2001' : 'acc-1100';
+      const je = postJournalEntry(db, {
+        voucherType: 'Receipt',
+        description: `Family Receipt ${receiptNumber} (${family.familyCode}) — ${student.fullName}`,
+        referenceModule: 'fees',
+        referenceId: payment.id,
+        createdBy: req.authUser!.fullName,
+        lines: [
+          { accountId: payment.accountId, debit: payment.amount, credit: 0, memo: receiptNumber },
+          ...(payment.discount > 0 ? [{ accountId: 'acc-5050', debit: payment.discount, credit: 0, memo: 'Family discount' }] : []),
+          { accountId: creditAccount, debit: 0, credit: payment.amount + payment.discount, memo: student.studentCode },
+        ],
+      });
+      (payment as { journalEntryId?: string }).journalEntryId = je.id;
+      db.feePayments.unshift(payment);
+      appendStudentLedgerEntry(db, {
+        dateAd,
+        dateBs,
+        invoiceNumber: receiptNumber,
+        studentId: student.id,
+        academicYearId: student.academicYearId,
+        examName: alloc.examName,
+        particulars: `Family Payment (${family.familyCode} · ${payment.paymentMethod})`,
+        entryType: payment.isAdvance ? 'ADVANCE' : 'PAYMENT',
+        debit: 0,
+        credit: payment.amount,
+        paymentMethod: payment.paymentMethod,
+        referenceNo: payment.referenceNo,
+        sourceId: payment.id,
+        createdBy: req.authUser!.fullName,
+      });
+      createdReceipts.push(payment);
+    }
+    const totalCollected = activeAllocations.reduce((s, a) => s + a.amount, 0);
+    recordAudit(db, req.authUser!, 'fees', 'FAMILY_PAYMENT', family.id, `Collected NPR ${totalCollected} from ${family.parentName} (${family.familyCode}) across ${createdReceipts.length} child(ren).`);
+    saveDb(db);
+    res.status(201).json({ receipts: createdReceipts, totalCollected });
+  });
+
+  // ========================================================================
+  // OTHER SCHOOL INCOME & CONTRA TRANSFERS (CASH <-> BANK)
+  // ========================================================================
+  app.post('/api/other-incomes', requireAuth, requireModule('accounting', 'create'), (req: AuthedRequest, res) => {
+    const schema = z.object({
+      title: z.string().min(2).max(160),
+      category: z.string().min(2).max(80).default('Other Income'),
+      amount: z.number().positive(),
+      incomeDateAd: z.string().optional(),
+      receivedFrom: z.string().max(120).optional().default(''),
+      paymentMethod: z.enum(['Cash', 'Bank Transfer', 'Online', 'Cheque']).default('Cash'),
+      accountId: z.string().default('acc-1001'),
+      creditAccountId: z.string().default('acc-4020'),
+      referenceNo: z.string().max(80).optional().default(''),
+      description: z.string().max(300).optional().default(''),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) { res.status(400).json({ error: 'Invalid income entry.' }); return; }
+    const db = loadDb();
+    if (!db.otherIncomes) db.otherIncomes = [];
+    const dateAd = parsed.data.incomeDateAd || todayKathmanduAd();
+    const incomeNumber = nextDocNumber(db, 'INC');
+    const je = postJournalEntry(db, {
+      voucherType: 'Receipt',
+      description: `Other Income ${incomeNumber} — ${parsed.data.title}`,
+      referenceModule: 'accounting',
+      referenceId: incomeNumber,
+      entryDateAd: dateAd,
+      createdBy: req.authUser!.fullName,
+      lines: [
+        { accountId: parsed.data.accountId, debit: parsed.data.amount, credit: 0, memo: incomeNumber },
+        { accountId: parsed.data.creditAccountId, debit: 0, credit: parsed.data.amount, memo: parsed.data.category },
+      ],
+    });
+    const rec: OtherIncomeRecord = {
+      id: crypto.randomUUID(),
+      incomeNumber,
+      title: parsed.data.title.trim(),
+      category: parsed.data.category.trim(),
+      amount: Math.round(parsed.data.amount * 100) / 100,
+      incomeDateAd: dateAd,
+      incomeDateBs: adToBs(dateAd) || todayKathmanduBs(),
+      receivedFrom: parsed.data.receivedFrom,
+      paymentMethod: parsed.data.paymentMethod,
+      accountId: parsed.data.accountId,
+      referenceNo: parsed.data.referenceNo,
+      description: parsed.data.description,
+      journalEntryId: je.id,
+      createdBy: req.authUser!.fullName,
+      createdAt: new Date().toISOString(),
+    };
+    db.otherIncomes.unshift(rec);
+    recordAudit(db, req.authUser!, 'accounting', 'CREATE_INCOME', rec.id, `Recorded other income ${incomeNumber}: ${rec.title} (NPR ${rec.amount}).`);
+    saveDb(db);
+    res.status(201).json(rec);
+  });
+
+  app.post('/api/contra-transfer', requireAuth, requireModule('accounting', 'create'), (req: AuthedRequest, res) => {
+    const schema = z.object({
+      fromAccountId: z.string().min(1),
+      toAccountId: z.string().min(1),
+      amount: z.number().positive(),
+      dateAd: z.string().optional(),
+      description: z.string().min(2).max(200),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success || parsed.data.fromAccountId === parsed.data.toAccountId) {
+      res.status(400).json({ error: 'Select two different cash/bank accounts and a positive amount.' });
+      return;
+    }
+    const db = loadDb();
+    const je = postJournalEntry(db, {
+      voucherType: 'Contra',
+      description: parsed.data.description,
+      referenceModule: 'accounting',
+      referenceId: 'CONTRA',
+      entryDateAd: parsed.data.dateAd || todayKathmanduAd(),
+      createdBy: req.authUser!.fullName,
+      lines: [
+        { accountId: parsed.data.toAccountId, debit: parsed.data.amount, credit: 0, memo: 'Transfer In' },
+        { accountId: parsed.data.fromAccountId, debit: 0, credit: parsed.data.amount, memo: 'Transfer Out' },
+      ],
+    });
+    recordAudit(db, req.authUser!, 'accounting', 'CONTRA_TRANSFER', je.id, `Contra transfer NPR ${parsed.data.amount}: ${parsed.data.description}.`);
+    saveDb(db);
+    res.status(201).json(je);
   });
 
   // ========================================================================
@@ -2673,6 +4176,170 @@ async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`SchoolOS server running on http://localhost:${PORT}`);
   });
+
+  // Start scheduled backup & auto-sync engine (runs every 60s)
+  const schedulerTimer = setInterval(() => {
+    void runScheduledBackupAndSync();
+  }, 60_000);
+  if (typeof schedulerTimer.unref === 'function') schedulerTimer.unref();
+}
+
+const BACKUP_DIR = path.resolve(process.cwd(), 'data', 'backups');
+let schedulerRunning = false;
+
+function resolveDatePair(rawAd?: string, rawBs?: string): { ad: string; bs: string } {
+  const cleanBs = (rawBs || '').trim();
+  const cleanAd = (rawAd || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(cleanBs)) {
+    const derivedAd = bsToAd(cleanBs);
+    return { bs: cleanBs, ad: /^\d{4}-\d{2}-\d{2}$/.test(cleanAd) && adToBs(cleanAd) === cleanBs ? cleanAd : derivedAd };
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(cleanAd)) {
+    return { ad: cleanAd, bs: adToBs(cleanAd) };
+  }
+  return { ad: '', bs: '' };
+}
+
+function ensureBackupDir(): void {
+  if (!fs.existsSync(BACKUP_DIR)) {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  }
+}
+
+function sanitizeBackupFilename(raw: string): string | null {
+  const base = path.basename(String(raw || '').trim());
+  if (base !== String(raw || '').trim()) return null;
+  if (!/^schoolos-backup-[a-zA-Z0-9._-]+\.json$/.test(base)) return null;
+  return base;
+}
+
+function parseSnapshotMeta(filename: string): { createdBs: string; reason: string } {
+  const bsMatch = filename.match(/(\d{4}-\d{2}-\d{2})/);
+  const reasonMatch = filename.match(/-(manual|scheduled|pre-restore)\.json$/);
+  return {
+    createdBs: bsMatch ? bsMatch[1] : '',
+    reason: reasonMatch ? reasonMatch[1] : 'snapshot',
+  };
+}
+
+function listBackupSnapshots(): { filename: string; sizeBytes: number; createdAt: string; createdBs: string; reason: string }[] {
+  ensureBackupDir();
+  const files = fs.readdirSync(BACKUP_DIR).filter((f) => /^schoolos-backup-[a-zA-Z0-9._-]+\.json$/.test(f));
+  return files
+    .map((filename) => {
+      const full = path.join(BACKUP_DIR, filename);
+      const stat = fs.statSync(full);
+      const meta = parseSnapshotMeta(filename);
+      return {
+        filename,
+        sizeBytes: stat.size,
+        createdAt: stat.mtime.toISOString(),
+        createdBs: meta.createdBs || adToBs(stat.mtime.toISOString().slice(0, 10)),
+        reason: meta.reason,
+      };
+    })
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+
+function createLocalBackupSnapshot(
+  db: ReturnType<typeof loadDb>,
+  reason: 'manual' | 'scheduled' | 'pre-restore',
+): { filename: string; sizeBytes: number; createdAt: string; createdBs: string; reason: string } {
+  ensureBackupDir();
+  const bsDate = todayKathmanduBs();
+  const now = new Date();
+  const ts = now.toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const filename = `schoolos-backup-${bsDate}-${ts}-${reason}.json`;
+  const targetPath = path.join(BACKUP_DIR, filename);
+  const tmpPath = `${targetPath}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), 'utf8');
+  fs.renameSync(tmpPath, targetPath);
+
+  const stat = fs.statSync(targetPath);
+  const cfg = { ...defaultBackupConfig(), ...(db.backupConfig || {}) };
+  cfg.lastBackupAt = now.toISOString();
+  cfg.lastBackupBs = bsDate;
+  cfg.lastBackupFile = filename;
+  db.backupConfig = cfg;
+
+  // Prune older snapshots beyond retention limit
+  const keep = Math.max(1, Math.min(100, Number(cfg.keepLastBackups || 10)));
+  const all = listBackupSnapshots();
+  for (const old of all.slice(keep)) {
+    try {
+      fs.unlinkSync(path.join(BACKUP_DIR, old.filename));
+    } catch {
+      // Ignore unlink error
+    }
+  }
+
+  return {
+    filename,
+    sizeBytes: stat.size,
+    createdAt: now.toISOString(),
+    createdBs: bsDate,
+    reason,
+  };
+}
+
+function getKathmanduTimeInfo(): { hhmm: string; dayOfWeek: number; dateKey: string } {
+  // Kathmandu is UTC+05:45 (345 minutes)
+  const ktmMs = Date.now() + 345 * 60 * 1000;
+  const ktm = new Date(ktmMs);
+  const hh = String(ktm.getUTCHours()).padStart(2, '0');
+  const mm = String(ktm.getUTCMinutes()).padStart(2, '0');
+  return {
+    hhmm: `${hh}:${mm}`,
+    dayOfWeek: ktm.getUTCDay(),
+    dateKey: ktm.toISOString().slice(0, 10),
+  };
+}
+
+async function runScheduledBackupAndSync(): Promise<void> {
+  if (schedulerRunning) return;
+  schedulerRunning = true;
+  try {
+    const db = loadDb();
+    const cfg = { ...defaultBackupConfig(), ...(db.backupConfig || {}) };
+    if (!cfg.autoBackupEnabled || cfg.backupInterval === 'manual') return;
+
+    const nowMs = Date.now();
+    const lastMs = cfg.lastBackupAt ? new Date(cfg.lastBackupAt).getTime() : 0;
+    const elapsedMs = nowMs - lastMs;
+    const ktm = getKathmanduTimeInfo();
+
+    let isDue = false;
+    if (cfg.backupInterval === 'hourly') {
+      isDue = elapsedMs >= 60 * 60 * 1000;
+    } else if (cfg.backupInterval === 'every_6h') {
+      isDue = elapsedMs >= 6 * 60 * 60 * 1000;
+    } else if (cfg.backupInterval === 'daily') {
+      const target = cfg.backupTime || '02:00';
+      isDue = ktm.hhmm >= target && elapsedMs >= 20 * 60 * 60 * 1000;
+    } else if (cfg.backupInterval === 'weekly') {
+      const target = cfg.backupTime || '02:00';
+      isDue = ktm.dayOfWeek === 6 && ktm.hhmm >= target && elapsedMs >= 6 * 24 * 60 * 60 * 1000;
+    }
+
+    if (!isDue) return;
+
+    createLocalBackupSnapshot(db, 'scheduled');
+    if (cfg.autoSyncToSupabase) {
+      const syncRes = await syncLocalDbToSupabase();
+      db.backupConfig = {
+        ...defaultBackupConfig(),
+        ...(db.backupConfig || {}),
+        lastSyncAt: new Date().toISOString(),
+        lastSyncStatus: syncRes.ok ? 'ok' : 'skipped',
+        lastSyncMessage: syncRes.message,
+      };
+    }
+    saveDb(db);
+  } catch (err) {
+    console.error('Scheduled backup/sync error:', err);
+  } finally {
+    schedulerRunning = false;
+  }
 }
 
 startServer().catch((err) => {

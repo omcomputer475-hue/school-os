@@ -12,6 +12,7 @@ import {
   Link2,
   CheckCircle2,
   AlertCircle,
+  Printer,
   Save,
   X,
 } from 'lucide-react';
@@ -29,7 +30,9 @@ import {
   StatusText,
 } from '../ui/Primitives.tsx';
 import { apiRequest } from '../../lib/api.ts';
-import { adToBs, bsToAd, currentBsYear, formatNPR, NEPAL_PROVINCES } from '../../lib/bsDate.ts';
+import { adToBs, bsToAd, currentBsYear, formatNPR, NEPAL_PROVINCES, todayKathmanduBs } from '../../lib/bsDate.ts';
+import { NepaliDatePicker } from '../NepaliDatePicker.tsx';
+import { buildAutoMilestonesPayload, computeAutoExamSplit } from '../../lib/billingHelpers.ts';
 import type { ApiStudent, BootstrapData, PrintDocumentRequest } from '../../types.ts';
 
 const MAX_SIBLINGS = 5;
@@ -105,10 +108,6 @@ export function StudentsModule({
     academicYear: data.academicYears[0]?.name || currentBsYear(),
     agreedAmount: '',
     notes: '',
-    firstTermPct: '25',
-    secondTermPct: '50',
-    thirdTermPct: '75',
-    finalPct: '100',
   });
 
   const [form, setForm] = useState({
@@ -136,7 +135,48 @@ export function StudentsModule({
     yearlyGuardianDealNotes: '',
     openingDueAmount: '',
     openingDueNote: '',
+    annualTotalFee: '',
+    annualFeeDiscount: '0',
     autoInvoice: true,
+  });
+
+  // Annual fee plan & ledger state inside Student Profile modal
+  const currentAy = data.academicYears.find((a) => a.isCurrent) || data.academicYears[0];
+  const activeExamConfigs = currentAy?.examConfigs && currentAy.examConfigs.length > 0
+    ? [...currentAy.examConfigs].sort((a, b) => a.order - b.order)
+    : [];
+  const [ledgerFilter, setLedgerFilter] = useState<'all' | 'daily' | 'monthly' | 'exam' | 'year'>('all');
+  const [ledgerExamFilter, setLedgerExamFilter] = useState('ALL');
+  const [planDraft, setPlanDraft] = useState<{
+    annualTotalFee: string;
+    previousYearDue: string;
+    discount: string;
+    adjustmentAmount: string;
+    adjustmentNote: string;
+    installments: Array<{
+      id: string;
+      examConfigId: string;
+      examName: string;
+      order: number;
+      amount: number;
+      paidAmount: number;
+      status: 'Paid' | 'Unpaid' | 'Partial' | 'Overdue' | 'Pending';
+    }>;
+  }>({
+    annualTotalFee: '',
+    previousYearDue: '0',
+    discount: '0',
+    adjustmentAmount: '0',
+    adjustmentNote: '',
+    installments: [],
+  });
+  const [adjOpen, setAdjOpen] = useState(false);
+  const [adjForm, setAdjForm] = useState({
+    entryType: 'DISCOUNT' as 'DISCOUNT' | 'ADJUSTMENT' | 'PREVIOUS_DUE',
+    amount: '',
+    direction: 'credit' as 'debit' | 'credit',
+    particulars: '',
+    examName: '',
   });
 
   // Sync selectedStudent when data refreshes
@@ -156,12 +196,38 @@ export function StudentsModule({
       academicYear: d?.academicYear || data.academicYears[0]?.name || currentBsYear(),
       agreedAmount: d ? String(d.agreedAmount) : '',
       notes: d?.notes || '',
-      firstTermPct: String(d?.examMilestones.firstTermPct ?? 25),
-      secondTermPct: String(d?.examMilestones.secondTermPct ?? 50),
-      thirdTermPct: String(d?.examMilestones.thirdTermPct ?? 75),
-      finalPct: String(d?.examMilestones.finalPct ?? 100),
     });
-  }, [selectedStudent?.id, selectedStudent?.updatedAt]);
+    const plan = data.studentFeePlans?.find(
+      (p) => p.studentId === selectedStudent.id && (!currentAy || p.academicYearId === currentAy.id),
+    );
+    if (plan) {
+      setPlanDraft({
+        annualTotalFee: String(plan.annualTotalFee),
+        previousYearDue: String(plan.previousYearDue || 0),
+        discount: String(plan.discount || 0),
+        adjustmentAmount: String(plan.adjustmentAmount || 0),
+        adjustmentNote: plan.adjustmentNote || '',
+        installments: plan.installments.map((inst) => ({ ...inst })),
+      });
+    } else {
+      setPlanDraft({
+        annualTotalFee: '',
+        previousYearDue: '0',
+        discount: '0',
+        adjustmentAmount: '0',
+        adjustmentNote: '',
+        installments: activeExamConfigs.map((cfg, idx) => ({
+          id: `inst-${cfg.id || idx}`,
+          examConfigId: cfg.id,
+          examName: cfg.name,
+          order: cfg.order || idx + 1,
+          amount: 0,
+          paidAmount: 0,
+          status: 'Unpaid',
+        })),
+      });
+    }
+  }, [selectedStudent?.id, selectedStudent?.updatedAt, data.studentFeePlans]);
 
   const filtered = useMemo(() => {
     return data.students.filter((s) => {
@@ -232,6 +298,8 @@ export function StudentsModule({
         yearlyGuardianDealAmount: form.yearlyGuardianDealAmount ? Number(form.yearlyGuardianDealAmount) : undefined,
         openingDueAmount: openingDueNumeric,
         openingDueNote: form.openingDueNote,
+        annualTotalFee: form.annualTotalFee ? Number(form.annualTotalFee) : 0,
+        annualFeeDiscount: form.annualFeeDiscount ? Number(form.annualFeeDiscount) : 0,
       };
       const res = await apiRequest<{
         student: ApiStudent;
@@ -266,6 +334,8 @@ export function StudentsModule({
         yearlyGuardianDealNotes: '',
         openingDueAmount: '',
         openingDueNote: '',
+        annualTotalFee: '',
+        annualFeeDiscount: '0',
       });
       setAdmissionSiblingPickId('');
       await onRefresh();
@@ -366,12 +436,7 @@ export function StudentsModule({
           academicYear: dealForm.academicYear,
           agreedAmount: Number(dealForm.agreedAmount || 0),
           notes: dealForm.notes,
-          examMilestones: {
-            firstTermPct: Number(dealForm.firstTermPct || 25),
-            secondTermPct: Number(dealForm.secondTermPct || 50),
-            thirdTermPct: Number(dealForm.thirdTermPct || 75),
-            finalPct: Number(dealForm.finalPct || 100),
-          },
+          examMilestones: buildAutoMilestonesPayload(activeExamConfigs.length || 4),
         }),
       });
       setSelectedStudent(updated);
@@ -384,8 +449,93 @@ export function StudentsModule({
     }
   }
 
+  function autoSplitDraftInstallments(annualRaw: number, discountRaw: number, adjRaw: number, prevDueRaw = 0) {
+    const net = Math.max(0, Math.round((annualRaw - discountRaw + adjRaw + prevDueRaw) * 100) / 100);
+    const cfgs = activeExamConfigs.length > 0
+      ? activeExamConfigs
+      : [{ id: 'ex-1', name: 'First Terminal', order: 1 }, { id: 'ex-2', name: 'Second Terminal', order: 2 }, { id: 'ex-3', name: 'Third Terminal', order: 3 }, { id: 'ex-4', name: 'Final Examination', order: 4 }];
+    const count = cfgs.length;
+    const base = Math.floor((net / count) * 100) / 100;
+    const remainder = Math.round((net - base * count) * 100) / 100;
+    setPlanDraft((prev) => ({
+      ...prev,
+      annualTotalFee: String(annualRaw),
+      previousYearDue: String(prevDueRaw),
+      discount: String(discountRaw),
+      adjustmentAmount: String(adjRaw),
+      installments: cfgs.map((cfg, idx) => {
+        const prevInst = prev.installments.find((i) => i.examConfigId === cfg.id);
+        const amount = idx === count - 1 ? Math.round((base + remainder) * 100) / 100 : base;
+        const paid = prevInst?.paidAmount || 0;
+        return {
+          id: prevInst?.id || `inst-${cfg.id}-${idx}`,
+          examConfigId: cfg.id,
+          examName: cfg.name,
+          order: cfg.order || idx + 1,
+          amount,
+          paidAmount: paid,
+          status: paid >= amount && amount > 0 ? 'Paid' : paid > 0 ? 'Partial' : 'Unpaid',
+        };
+      }),
+    }));
+  }
+
+  async function saveAnnualFeePlan(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedStudent) return;
+    setBusy(true);
+    setError('');
+    try {
+      await apiRequest(`/api/students/${selectedStudent.id}/fee-plan`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          academicYearId: currentAy?.id,
+          annualTotalFee: Number(planDraft.annualTotalFee || 0),
+          previousYearDue: Number(planDraft.previousYearDue || 0),
+          discount: Number(planDraft.discount || 0),
+          adjustmentAmount: Number(planDraft.adjustmentAmount || 0),
+          adjustmentNote: planDraft.adjustmentNote,
+          installments: planDraft.installments,
+        }),
+      });
+      setToast(`Saved annual fee plan for ${selectedStudent.fullName}.`);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save annual fee plan.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitLedgerAdjustment(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedStudent) return;
+    setBusy(true);
+    setError('');
+    try {
+      await apiRequest(`/api/students/${selectedStudent.id}/ledger-adjustment`, {
+        method: 'POST',
+        body: JSON.stringify({
+          entryType: adjForm.entryType,
+          amount: Number(adjForm.amount || 0),
+          direction: adjForm.direction,
+          particulars: adjForm.particulars,
+          examName: adjForm.examName || undefined,
+        }),
+      });
+      setAdjOpen(false);
+      setAdjForm({ entryType: 'DISCOUNT', amount: '', direction: 'credit', particulars: '', examName: '' });
+      setToast(`Recorded ledger adjustment for ${selectedStudent.fullName}.`);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to record adjustment.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const paidForStudent = (studentId: string) =>
-    data.feePayments.filter((p) => p.studentId === studentId && !p.isRefund).reduce((sum, p) => sum + p.amount, 0);
+    data.feePayments.filter((p) => p.studentId === studentId && !p.isRefund && !p.isReversed).reduce((sum, p) => sum + p.amount, 0);
 
   return (
     <div className="space-y-5">
@@ -587,22 +737,16 @@ export function StudentsModule({
                 {data.classes.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
             </Field>
-            <Field label="Date of Birth (AD)">
-              <input
-                type="date"
-                className={inputCls}
-                value={form.dobAd}
-                onChange={(e) => setForm({ ...form, dobAd: e.target.value, dobBs: adToBs(e.target.value) })}
-              />
-            </Field>
-            <Field label="Date of Birth (BS)">
-              <input
-                className={`${inputCls} font-mono`}
-                value={form.dobBs}
-                placeholder="2073-01-29"
-                onChange={(e) => setForm({ ...form, dobBs: e.target.value, dobAd: bsToAd(e.target.value) || form.dobAd })}
-              />
-            </Field>
+            <div className="sm:col-span-2">
+              <Field label="Date of Birth (BS)">
+                <NepaliDatePicker
+                  valueAd={form.dobAd}
+                  valueBs={form.dobBs}
+                  onChangeAd={(ad) => setForm((prev) => ({ ...prev, dobAd: ad }))}
+                  onChangeBs={(bs) => setForm((prev) => ({ ...prev, dobBs: bs }))}
+                />
+              </Field>
+            </div>
             <Field label="Blood Group">
               <select className={inputCls} value={form.bloodGroup} onChange={(e) => setForm({ ...form, bloodGroup: e.target.value })}>
                 <option value="">Optional</option>
@@ -775,10 +919,31 @@ export function StudentsModule({
             </div>
           </div>
 
-          {/* Previous / Opening Due & Live Fee Due Preview */}
+          {/* Annual Fee Plan, Previous Due & Live Fee Due Preview */}
           <div className="pt-4 border-t border-slate-100 space-y-3">
-            <div className="grid sm:grid-cols-2 gap-4">
-              <Field label="Previous / Opening Due (NPR)">
+            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+              <Field label={`Annual Total Fee (${activeExamConfigs.length || 4} Exams)`}>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  className={`${inputCls} font-mono tabular-nums`}
+                  placeholder="e.g. 10000"
+                  value={form.annualTotalFee}
+                  onChange={(e) => setForm({ ...form, annualTotalFee: e.target.value })}
+                />
+              </Field>
+              <Field label="Annual Fee Discount (NPR)">
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  className={`${inputCls} font-mono tabular-nums`}
+                  value={form.annualFeeDiscount}
+                  onChange={(e) => setForm({ ...form, annualFeeDiscount: e.target.value })}
+                />
+              </Field>
+              <Field label="Previous Year Due (NPR)">
                 <input
                   type="number"
                   min="0"
@@ -798,6 +963,31 @@ export function StudentsModule({
                 />
               </Field>
             </div>
+
+            {Number(form.annualTotalFee || 0) > 0 && activeExamConfigs.length > 0 && (() => {
+              const net = Math.max(0, Number(form.annualTotalFee || 0) - Number(form.annualFeeDiscount || 0));
+              const n = activeExamConfigs.length;
+              const base = Math.floor((net / n) * 100) / 100;
+              const rem = Math.round((net - base * n) * 100) / 100;
+              return (
+                <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-3 text-xs space-y-2">
+                  <div className="flex justify-between font-bold text-blue-950">
+                    <span>Auto-Generated Exam Installments ({n} Exams — {currentAy?.name})</span>
+                    <span className="font-mono">{formatNPR(net)}</span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {activeExamConfigs.map((cfg, idx) => (
+                      <div key={cfg.id} className="bg-white border border-blue-100 rounded-lg px-2.5 py-1.5 flex justify-between gap-2">
+                        <span className="truncate text-slate-700">{cfg.name}</span>
+                        <span className="font-mono font-semibold text-slate-900 shrink-0">
+                          {formatNPR(idx === n - 1 ? base + rem : base)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
 
             <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -880,12 +1070,12 @@ export function StudentsModule({
           const paid = paidForStudent(selectedStudent.id);
           const deal = selectedStudent.yearlyGuardianDeal;
           const milestones = deal
-            ? [
-                { label: 'First Terminal', pct: deal.examMilestones.firstTermPct },
-                { label: 'Second Terminal', pct: deal.examMilestones.secondTermPct },
-                { label: 'Third Terminal', pct: deal.examMilestones.thirdTermPct },
-                { label: 'Final Examination', pct: deal.examMilestones.finalPct },
-              ]
+            ? computeAutoExamSplit(deal.agreedAmount, activeExamConfigs).map((row) => ({
+                label: row.name,
+                pct: row.cumulativePct,
+                shareAmount: row.amount,
+                cumulativeAmount: row.cumulativeAmount,
+              }))
             : [];
           return (
             <div className="space-y-5">
@@ -1103,11 +1293,20 @@ export function StudentsModule({
                           <input className={inputCls} placeholder="e.g. Discount agreed with father" value={dealForm.notes} onChange={(e) => setDealForm({ ...dealForm, notes: e.target.value })} />
                         </Field>
                       </div>
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
-                        <Field label="1st Term Due (%)"><input type="number" min="0" max="100" className={`${inputCls} font-mono`} value={dealForm.firstTermPct} onChange={(e) => setDealForm({ ...dealForm, firstTermPct: e.target.value })} /></Field>
-                        <Field label="2nd Term Due (%)"><input type="number" min="0" max="100" className={`${inputCls} font-mono`} value={dealForm.secondTermPct} onChange={(e) => setDealForm({ ...dealForm, secondTermPct: e.target.value })} /></Field>
-                        <Field label="3rd Term Due (%)"><input type="number" min="0" max="100" className={`${inputCls} font-mono`} value={dealForm.thirdTermPct} onChange={(e) => setDealForm({ ...dealForm, thirdTermPct: e.target.value })} /></Field>
-                        <Field label="Final Exam Due (%)"><input type="number" min="0" max="100" className={`${inputCls} font-mono`} value={dealForm.finalPct} onChange={(e) => setDealForm({ ...dealForm, finalPct: e.target.value })} /></Field>
+                      <div className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50/70">
+                        <div className="px-3 py-2 border-b border-slate-200 flex items-center justify-between text-[11px] font-bold text-slate-700">
+                          <span>Auto-Split Preview (Automatic from Total Balance — Read-Only Check)</span>
+                          <span className="font-mono text-blue-700">{activeExamConfigs.length || 4} Exams</span>
+                        </div>
+                        <div className="grid sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200/70 text-xs">
+                          {computeAutoExamSplit(Number(dealForm.agreedAmount || 0), activeExamConfigs).map((row) => (
+                            <div key={row.examConfigId} className="p-2.5">
+                              <p className="text-[10.5px] text-slate-500 truncate">{row.order}. {row.name}</p>
+                              <p className="font-mono font-bold text-slate-900 mt-0.5">{formatNPR(row.amount)}</p>
+                              <p className="text-[10px] text-slate-400">Cumulative: {formatNPR(row.cumulativeAmount)} ({row.cumulativePct}%)</p>
+                            </div>
+                          ))}
+                        </div>
                       </div>
                       <div className="flex justify-end">
                         <button type="submit" disabled={busy} className={btnPrimaryCls}><Save className="h-3.5 w-3.5" />Save Yearly Deal</button>
@@ -1118,13 +1317,13 @@ export function StudentsModule({
                   {deal && deal.agreedAmount > 0 && (
                     <div className="grid sm:grid-cols-2 gap-3">
                       {milestones.map((m) => {
-                        const target = Math.round((deal.agreedAmount * m.pct) / 100);
+                        const target = Math.round(m.cumulativeAmount);
                         const cleared = paid >= target;
                         const remaining = Math.max(0, target - paid);
                         return (
                           <div key={m.label} className={`p-3.5 rounded-xl border ${cleared ? 'bg-emerald-50/70 border-emerald-200' : 'bg-amber-50/70 border-amber-200'}`}>
                             <div className="flex items-center justify-between">
-                              <p className="text-xs font-bold text-slate-900">{m.label} ({m.pct}%)</p>
+                              <p className="text-xs font-bold text-slate-900">{m.label} (Auto {m.pct}%)</p>
                               {cleared ? <CheckCircle2 className="h-4 w-4 text-emerald-600" /> : <AlertCircle className="h-4 w-4 text-amber-600" />}
                             </div>
                             <p className="text-xs text-slate-600 mt-1">
@@ -1141,31 +1340,293 @@ export function StudentsModule({
                 </div>
               )}
 
-              {profileTab === 'fees' && (
-                <div className="space-y-3">
-                  <p className="text-xs font-semibold text-slate-500">Invoices</p>
-                  {data.feeInvoices.filter((i) => i.studentId === selectedStudent.id).length === 0 ? (
-                    <p className="text-sm text-slate-500">No invoices yet.</p>
-                  ) : (
-                    <table className="w-full text-xs">
-                      <thead className="bg-slate-50 text-slate-500">
-                        <tr><th className="p-2 text-left">Invoice</th><th className="p-2 text-left">Period</th><th className="p-2 text-right">Total</th><th className="p-2 text-right">Paid</th><th className="p-2 text-left">Status</th></tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {data.feeInvoices.filter((i) => i.studentId === selectedStudent.id).map((i) => (
-                          <tr key={i.id}>
-                            <td className="p-2 font-mono">{i.invoiceNumber}</td>
-                            <td className="p-2">{i.billingPeriod}</td>
-                            <td className="p-2 text-right font-mono">{formatNPR(i.totalAmount)}</td>
-                            <td className="p-2 text-right font-mono">{formatNPR(i.paidAmount)}</td>
-                            <td className="p-2"><StatusText status={i.status} /></td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  )}
-                </div>
-              )}
+              {profileTab === 'fees' && (() => {
+                const stPlan = data.studentFeePlans?.find(
+                  (p) => p.studentId === selectedStudent.id && (!currentAy || p.academicYearId === currentAy.id),
+                );
+                const stInvs = data.feeInvoices.filter((i) => i.studentId === selectedStudent.id);
+                const allLedger = (data.studentLedger || []).filter((l) => l.studentId === selectedStudent.id);
+                const todayBsStr = todayKathmanduBs();
+                const monthBsStr = todayBsStr.slice(0, 7);
+                const filteredLedger = allLedger.filter((l) => {
+                  const rowBs = l.dateBs || adToBs(l.dateAd);
+                  if (ledgerFilter === 'daily') return rowBs === todayBsStr;
+                  if (ledgerFilter === 'monthly') return rowBs.startsWith(monthBsStr);
+                  if (ledgerFilter === 'year' && currentAy) return l.academicYearId === currentAy.id;
+                  if (ledgerFilter === 'exam' && ledgerExamFilter !== 'ALL') return l.examName === ledgerExamFilter;
+                  return true;
+                });
+                const totalDr = filteredLedger.reduce((s, l) => s + l.debit, 0);
+                const totalCr = filteredLedger.reduce((s, l) => s + l.credit, 0);
+                const prevDue = stPlan?.previousYearDue || 0;
+                const annualTotal = stPlan?.annualTotalFee || stInvs.reduce((s, i) => s + i.subtotal, 0);
+                const activeInst = stPlan?.installments.find((i) => i.status !== 'Paid') || stPlan?.installments[0];
+                const currentExamFee = activeInst ? activeInst.amount : 0;
+                const totalPayable = Math.max(0, annualTotal - (stPlan?.discount || 0) + prevDue);
+                const remainingDue = Math.max(0, selectedStudent.balance);
+                const overallStatus = remainingDue <= 0 ? 'Paid' : paid > 0 ? 'Partial' : 'Unpaid';
+                const planNet = Math.max(
+                  0,
+                  Number(planDraft.annualTotalFee || 0) -
+                    Number(planDraft.discount || 0) +
+                    Number(planDraft.adjustmentAmount || 0) +
+                    Number(planDraft.previousYearDue || 0),
+                );
+                const instSum = Math.round(planDraft.installments.reduce((s, i) => s + Number(i.amount || 0), 0) * 100) / 100;
+
+                return (
+                  <div className="space-y-5">
+                    {/* 8-Metric Student Fee Profile Header */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200"><p className="text-slate-500">1. Annual Total Fee</p><p className="font-mono font-bold text-slate-900 text-sm mt-0.5 tabular-nums">{formatNPR(annualTotal)}</p></div>
+                      <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200"><p className="text-amber-800">2. Previous Due</p><p className="font-mono font-bold text-amber-900 text-sm mt-0.5 tabular-nums">{formatNPR(prevDue)}</p></div>
+                      <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200"><p className="text-blue-800">3. Current Exam Fee</p><p className="font-mono font-bold text-blue-900 text-sm mt-0.5 tabular-nums">{formatNPR(currentExamFee)}</p></div>
+                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200"><p className="text-slate-500">4. Total Payable</p><p className="font-mono font-bold text-slate-900 text-sm mt-0.5 tabular-nums">{formatNPR(totalPayable)}</p></div>
+                      <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200"><p className="text-emerald-800">5. Total Paid</p><p className="font-mono font-bold text-emerald-900 text-sm mt-0.5 tabular-nums">{formatNPR(paid)}</p></div>
+                      <div className="p-3 rounded-xl bg-rose-50/70 border border-rose-200"><p className="text-rose-800">6. Remaining Due</p><p className="font-mono font-bold text-rose-900 text-sm mt-0.5 tabular-nums">{formatNPR(remainingDue)}</p></div>
+                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200"><p className="text-slate-500">7. Current Exam Status</p><p className="font-semibold text-slate-900 mt-1">{activeInst ? `${activeInst.examName}: ${activeInst.status}` : 'Not set'}</p></div>
+                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200"><p className="text-slate-500">8. Overall Payment Status</p><div className="mt-1"><StatusText status={overallStatus} /></div></div>
+                    </div>
+
+                    {/* Editable Annual Fee Plan & Exam Installments */}
+                    <form onSubmit={saveAnnualFeePlan} className="border border-slate-200 rounded-xl p-4 bg-white space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide">
+                          Annual + Previous Due Fee Plan &amp; Auto-Split ({currentAy?.name || 'Active Session'})
+                        </h4>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            autoSplitDraftInstallments(
+                              Number(planDraft.annualTotalFee || 0),
+                              Number(planDraft.discount || 0),
+                              Number(planDraft.adjustmentAmount || 0),
+                              Number(planDraft.previousYearDue || 0),
+                            )
+                          }
+                          className={btnSecondaryCls}
+                        >
+                          Auto-Split (Annual + Due)
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        <Field label="Annual Total Fee">
+                          <input
+                            type="number"
+                            min="0"
+                            className={`${inputCls} font-mono`}
+                            value={planDraft.annualTotalFee}
+                            onChange={(e) =>
+                              autoSplitDraftInstallments(
+                                Number(e.target.value || 0),
+                                Number(planDraft.discount || 0),
+                                Number(planDraft.adjustmentAmount || 0),
+                                Number(planDraft.previousYearDue || 0),
+                              )
+                            }
+                          />
+                        </Field>
+                        <Field label="Previous Year Due">
+                          <input
+                            type="number"
+                            min="0"
+                            className={`${inputCls} font-mono`}
+                            value={planDraft.previousYearDue}
+                            onChange={(e) =>
+                              autoSplitDraftInstallments(
+                                Number(planDraft.annualTotalFee || 0),
+                                Number(planDraft.discount || 0),
+                                Number(planDraft.adjustmentAmount || 0),
+                                Number(e.target.value || 0),
+                              )
+                            }
+                          />
+                        </Field>
+                        <Field label="Discount">
+                          <input
+                            type="number"
+                            min="0"
+                            className={`${inputCls} font-mono`}
+                            value={planDraft.discount}
+                            onChange={(e) =>
+                              autoSplitDraftInstallments(
+                                Number(planDraft.annualTotalFee || 0),
+                                Number(e.target.value || 0),
+                                Number(planDraft.adjustmentAmount || 0),
+                                Number(planDraft.previousYearDue || 0),
+                              )
+                            }
+                          />
+                        </Field>
+                        <Field label="Adjustment (+/-)">
+                          <input
+                            type="number"
+                            className={`${inputCls} font-mono`}
+                            value={planDraft.adjustmentAmount}
+                            onChange={(e) =>
+                              autoSplitDraftInstallments(
+                                Number(planDraft.annualTotalFee || 0),
+                                Number(planDraft.discount || 0),
+                                Number(e.target.value || 0),
+                                Number(planDraft.previousYearDue || 0),
+                              )
+                            }
+                          />
+                        </Field>
+                      </div>
+
+                      {planDraft.installments.length > 0 && (
+                        <div className="border border-slate-200 rounded-lg overflow-hidden">
+                          <table className="w-full text-xs">
+                            <thead className="bg-slate-50 text-slate-600">
+                              <tr><th className="p-2 text-left">Examination (Auto-Split)</th><th className="p-2 text-right w-32">Fee (NPR)</th><th className="p-2 text-right">Paid</th><th className="p-2 text-left">Status</th></tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {planDraft.installments.map((inst, idx) => (
+                                <tr key={inst.examConfigId || idx}>
+                                  <td className="p-2 font-medium text-slate-800">{inst.examName}</td>
+                                  <td className="p-2 text-right font-mono font-semibold text-slate-900">
+                                    {formatNPR(inst.amount)}
+                                  </td>
+                                  <td className="p-2 text-right font-mono text-emerald-700">{formatNPR(inst.paidAmount)}</td>
+                                  <td className="p-2"><StatusText status={inst.status} /></td>
+                                </tr>
+                              ))}
+                              <tr className="bg-slate-50 font-bold">
+                                <td className="p-2 text-right">Installments Total (Annual + Due Target: {formatNPR(planNet)})</td>
+                                <td className={`p-2 text-right font-mono ${Math.abs(instSum - planNet) > 0.05 ? 'text-rose-700' : 'text-emerald-700'}`}>{formatNPR(instSum)}</td>
+                                <td colSpan={2} className="p-2 text-[11px] font-normal text-slate-500">
+                                  {Math.abs(instSum - planNet) > 0.05 ? 'Click Auto-Split (Annual + Due)' : 'Matches annual + previous due'}
+                                </td>
+                              </tr>
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <input
+                          className={`${inputCls} flex-1 min-w-[200px]`}
+                          placeholder="Authorized adjustment note (if installments differ from net annual)"
+                          value={planDraft.adjustmentNote}
+                          onChange={(e) => setPlanDraft({ ...planDraft, adjustmentNote: e.target.value })}
+                        />
+                        <button type="submit" disabled={busy} className={btnPrimaryCls}>
+                          <Save className="h-3.5 w-3.5" /> Save Annual Fee Plan
+                        </button>
+                      </div>
+                    </form>
+
+                    {/* Individual Student Fee Ledger */}
+                    <div className="border border-slate-200 rounded-xl p-4 bg-white space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide">Individual Student Fee Ledger</h4>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select className={`${inputCls} py-1.5 text-xs w-36`} value={ledgerFilter} onChange={(e) => setLedgerFilter(e.target.value as 'all' | 'daily' | 'monthly' | 'exam' | 'year')}>
+                            <option value="all">All History</option>
+                            <option value="year">Academic Year</option>
+                            <option value="monthly">This Month</option>
+                            <option value="daily">Today</option>
+                            <option value="exam">By Examination</option>
+                          </select>
+                          {ledgerFilter === 'exam' && (
+                            <select className={`${inputCls} py-1.5 text-xs w-40`} value={ledgerExamFilter} onChange={(e) => setLedgerExamFilter(e.target.value)}>
+                              <option value="ALL">All Exams</option>
+                              {Array.from(new Set(allLedger.map((l) => l.examName).filter(Boolean))).map((name) => (
+                                <option key={name} value={name}>{name}</option>
+                              ))}
+                            </select>
+                          )}
+                          <button type="button" onClick={() => setAdjOpen(true)} className={btnSecondaryCls}>+ Discount / Adj</button>
+                          <ExportButtons
+                            filename={`ledger-${selectedStudent.studentCode}`}
+                            rows={filteredLedger.map((l) => ({
+                              DateBS: l.dateBs,
+                              DateAD: l.dateAd,
+                              Invoice: l.invoiceNumber,
+                              Exam: l.examName || '',
+                              Particulars: l.particulars,
+                              Debit: l.debit,
+                              Credit: l.credit,
+                              Balance: l.balanceAfter,
+                              Method: l.paymentMethod || '',
+                              Ref: l.referenceNo || '',
+                            }))}
+                          />
+                          <button type="button" onClick={() => onPrint({ type: 'student_ledger', studentId: selectedStudent.id })} className={btnSecondaryCls}>
+                            <Printer className="h-3.5 w-3.5" /> PDF / Print
+                          </button>
+                        </div>
+                      </div>
+
+                      {filteredLedger.length === 0 ? (
+                        <p className="text-xs text-slate-500 py-4 text-center">No ledger entries matching this filter.</p>
+                      ) : (
+                        <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                          <table className="w-full text-[11px]">
+                            <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                              <tr>
+                                <th className="p-2 text-left">Date</th>
+                                <th className="p-2 text-left">Invoice / Ref</th>
+                                <th className="p-2 text-left">Exam</th>
+                                <th className="p-2 text-left">Particulars</th>
+                                <th className="p-2 text-right">Debit</th>
+                                <th className="p-2 text-right">Credit</th>
+                                <th className="p-2 text-right">Balance</th>
+                                <th className="p-2 text-left">Method</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {filteredLedger.map((l) => (
+                                <tr key={l.id}>
+                                  <td className="p-2 font-mono whitespace-nowrap">{l.dateBs}</td>
+                                  <td className="p-2 font-mono whitespace-nowrap">{l.invoiceNumber}</td>
+                                  <td className="p-2 text-slate-600">{l.examName || '-'}</td>
+                                  <td className="p-2">{l.particulars}</td>
+                                  <td className="p-2 text-right font-mono text-rose-700">{l.debit > 0 ? formatNPR(l.debit) : '-'}</td>
+                                  <td className="p-2 text-right font-mono text-emerald-700">{l.credit > 0 ? formatNPR(l.credit) : '-'}</td>
+                                  <td className="p-2 text-right font-mono font-bold">{formatNPR(l.balanceAfter)}</td>
+                                  <td className="p-2 text-slate-600">{l.paymentMethod || '-'}</td>
+                                </tr>
+                              ))}
+                              <tr className="bg-slate-50 font-bold border-t-2 border-slate-200">
+                                <td colSpan={4} className="p-2 text-right">Totals</td>
+                                <td className="p-2 text-right font-mono text-rose-700">{formatNPR(totalDr)}</td>
+                                <td className="p-2 text-right font-mono text-emerald-700">{formatNPR(totalCr)}</td>
+                                <td className="p-2 text-right font-mono">{formatNPR(remainingDue)}</td>
+                                <td />
+                              </tr>
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Legacy Invoice Summary */}
+                    {stInvs.length > 0 && (
+                      <div className="space-y-2">
+                        <p className="text-xs font-semibold text-slate-500">Issued Invoices</p>
+                        <table className="w-full text-xs border border-slate-200 rounded-lg overflow-hidden">
+                          <thead className="bg-slate-50 text-slate-500">
+                            <tr><th className="p-2 text-left">Invoice</th><th className="p-2 text-left">Period</th><th className="p-2 text-right">Total</th><th className="p-2 text-right">Paid</th><th className="p-2 text-left">Status</th></tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {stInvs.map((i) => (
+                              <tr key={i.id}>
+                                <td className="p-2 font-mono">{i.invoiceNumber}</td>
+                                <td className="p-2">{i.billingPeriod}</td>
+                                <td className="p-2 text-right font-mono">{formatNPR(i.totalAmount)}</td>
+                                <td className="p-2 text-right font-mono">{formatNPR(i.paidAmount)}</td>
+                                <td className="p-2"><StatusText status={i.status} /></td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {profileTab === 'attendance' && (
                 <div className="space-y-2">
@@ -1174,7 +1635,7 @@ export function StudentsModule({
                   ) : (
                     data.attendance.filter((a) => a.entityType === 'student' && a.entityId === selectedStudent.id).slice(0, 20).map((a) => (
                       <div key={a.id} className="flex justify-between py-1.5 border-b border-slate-100 text-xs">
-                        <span className="font-mono">{a.dateBs} BS ({a.dateAd})</span>
+                        <span className="font-mono">{a.dateBs || adToBs(a.dateAd)} BS</span>
                         <StatusText status={a.status} />
                       </div>
                     ))
@@ -1203,6 +1664,45 @@ export function StudentsModule({
             </div>
           );
         })()}
+      </Modal>
+
+      <Modal open={adjOpen} title="Record Discount or Ledger Adjustment" onClose={() => setAdjOpen(false)} size="md">
+        <form onSubmit={submitLedgerAdjustment} className="space-y-3.5">
+          <Field label="Entry Type">
+            <select
+              className={inputCls}
+              value={adjForm.entryType}
+              onChange={(e) => {
+                const t = e.target.value as 'DISCOUNT' | 'ADJUSTMENT' | 'PREVIOUS_DUE';
+                setAdjForm({ ...adjForm, entryType: t, direction: t === 'PREVIOUS_DUE' ? 'debit' : 'credit' });
+              }}
+            >
+              <option value="DISCOUNT">Discount / Scholarship (Credit)</option>
+              <option value="ADJUSTMENT">Authorized Adjustment</option>
+              <option value="PREVIOUS_DUE">Previous Year Due (Debit)</option>
+            </select>
+          </Field>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Amount (NPR)" required>
+              <input type="number" min="1" step="0.01" required className={`${inputCls} font-mono`} value={adjForm.amount} onChange={(e) => setAdjForm({ ...adjForm, amount: e.target.value })} />
+            </Field>
+            {adjForm.entryType === 'ADJUSTMENT' && (
+              <Field label="Direction">
+                <select className={inputCls} value={adjForm.direction} onChange={(e) => setAdjForm({ ...adjForm, direction: e.target.value as 'debit' | 'credit' })}>
+                  <option value="credit">Credit (Reduces Due)</option>
+                  <option value="debit">Debit (Increases Due)</option>
+                </select>
+              </Field>
+            )}
+          </div>
+          <Field label="Particulars / Reason" required>
+            <input required className={inputCls} placeholder="e.g. Merit scholarship discount approved by principal" value={adjForm.particulars} onChange={(e) => setAdjForm({ ...adjForm, particulars: e.target.value })} />
+          </Field>
+          <div className="flex justify-end gap-2 pt-2">
+            <button type="button" onClick={() => setAdjOpen(false)} className={btnSecondaryCls}>Cancel</button>
+            <button type="submit" disabled={busy} className={btnPrimaryCls}>{busy ? 'Posting...' : 'Post Adjustment'}</button>
+          </div>
+        </form>
       </Modal>
     </div>
   );

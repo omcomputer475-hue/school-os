@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowLeft, ArrowRight, Check, KeyRound, Lock, Building2, Palette, BookOpen, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, ArrowDown, ArrowRight, ArrowUp, Check, KeyRound, Lock, Building2, Palette, BookOpen, ShieldCheck, Plus, Trash2 } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api.ts';
 import { currentBsYear, NEPAL_PROVINCES } from '../lib/bsDate.ts';
 import { FileUploadField, Field, inputCls, btnPrimaryCls, btnSecondaryCls } from './ui/Primitives.tsx';
@@ -412,6 +412,22 @@ function SetupWizard({
   });
 
   const [academicYearName, setAcademicYearName] = useState(`${bsY}/${Number(bsY) + 1}`);
+  const [academicYearStartDate, setAcademicYearStartDate] = useState(`${bsY}-01-01`);
+  const [academicYearEndDate, setAcademicYearEndDate] = useState(`${bsY}-12-30`);
+  const [examConfigs, setExamConfigs] = useState<Array<{
+    id: string;
+    name: string;
+    order: number;
+    startDateBs: string;
+    endDateBs: string;
+    resultPublishDateBs: string;
+    status: 'Scheduled' | 'Ongoing' | 'Completed' | 'Published';
+  }>>([
+    { id: 'exam-cfg-1', name: 'First Terminal Examination', order: 1, startDateBs: `${bsY}-03-15`, endDateBs: `${bsY}-03-25`, resultPublishDateBs: `${bsY}-04-05`, status: 'Scheduled' },
+    { id: 'exam-cfg-2', name: 'Second Terminal Examination', order: 2, startDateBs: `${bsY}-06-15`, endDateBs: `${bsY}-06-25`, resultPublishDateBs: `${bsY}-07-05`, status: 'Scheduled' },
+    { id: 'exam-cfg-3', name: 'Third Terminal Examination', order: 3, startDateBs: `${bsY}-09-15`, endDateBs: `${bsY}-09-25`, resultPublishDateBs: `${bsY}-10-05`, status: 'Scheduled' },
+    { id: 'exam-cfg-4', name: 'Final Examination', order: 4, startDateBs: `${bsY}-12-01`, endDateBs: `${bsY}-12-12`, resultPublishDateBs: `${bsY}-12-25`, status: 'Scheduled' },
+  ]);
   const [selectedClasses, setSelectedClasses] = useState<string[]>([
     'Nursery', 'LKG', 'UKG', 'Grade 1', 'Grade 2', 'Grade 3', 'Grade 4', 'Grade 5', 'Grade 6', 'Grade 7', 'Grade 8', 'Grade 9', 'Grade 10',
   ]);
@@ -443,7 +459,11 @@ function SetupWizard({
 
   function validateStep(): string | null {
     if (step === 0 && school.officialName.trim().length < 2) return 'Enter your official school name.';
-    if (step === 2 && selectedClasses.length === 0) return 'Select at least one class to initialize.';
+    if (step === 2) {
+      if (selectedClasses.length === 0) return 'Select at least one class to initialize.';
+      if (examConfigs.length === 0) return 'Configure at least one examination for the academic year.';
+      if (examConfigs.some((e) => !e.name.trim())) return 'Every examination must have a name.';
+    }
     if (step === 3) {
       if (admin.fullName.trim().length < 2) return 'Enter the administrator full name.';
       if (!admin.email.includes('@')) return 'Enter a valid administrator email.';
@@ -453,6 +473,46 @@ function SetupWizard({
       if (admin.mpin !== admin.confirmMpin) return 'MPIN and confirmation do not match.';
     }
     return null;
+  }
+
+  function applyExamCount(countRaw: number) {
+    const count = Math.max(1, Math.min(12, Math.floor(countRaw || 1)));
+    const defaultLabels = [
+      'First Terminal Examination',
+      'Second Terminal Examination',
+      'Third Terminal Examination',
+      'Fourth Terminal Examination',
+      'Fifth Terminal Examination',
+      'Sixth Terminal Examination',
+    ];
+    setExamConfigs((prev) => {
+      const next = prev.slice(0, count);
+      while (next.length < count) {
+        const idx = next.length;
+        const isLast = idx === count - 1 && count > 1;
+        next.push({
+          id: `exam-cfg-${Date.now()}-${idx}`,
+          name: isLast ? 'Final Examination' : (defaultLabels[idx] || `Examination ${idx + 1}`),
+          order: idx + 1,
+          startDateBs: '',
+          endDateBs: '',
+          resultPublishDateBs: '',
+          status: 'Scheduled',
+        });
+      }
+      return next.map((e, i) => ({ ...e, order: i + 1 }));
+    });
+  }
+
+  function moveExam(idx: number, dir: -1 | 1) {
+    setExamConfigs((prev) => {
+      const target = idx + dir;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(idx, 1);
+      copy.splice(target, 0, item);
+      return copy.map((e, i) => ({ ...e, order: i + 1 }));
+    });
   }
 
   async function finishSetup() {
@@ -466,6 +526,17 @@ function SetupWizard({
         body: JSON.stringify({
           school,
           academicYearName,
+          academicYearStartDate,
+          academicYearEndDate,
+          examConfigs: examConfigs.map((e, i) => ({
+            id: e.id,
+            name: e.name.trim(),
+            order: i + 1,
+            startDateBs: e.startDateBs,
+            endDateBs: e.endDateBs,
+            resultPublishDateBs: e.resultPublishDateBs,
+            status: e.status,
+          })),
           classes: selectedClasses,
           defaultTuitionFee: Number(defaultTuitionFee || 0),
           defaultAdmissionFee: Number(defaultAdmissionFee || 0),
@@ -687,9 +758,15 @@ function SetupWizard({
 
           {step === 2 && (
             <div className="space-y-5">
-              <div className="grid sm:grid-cols-3 gap-4">
-                <Field label="Academic Year (BS)">
+              <div className="grid sm:grid-cols-3 gap-3.5">
+                <Field label="Academic Year (BS)" required>
                   <input className={inputCls} value={academicYearName} onChange={(e) => setAcademicYearName(e.target.value)} />
+                </Field>
+                <Field label="Year Start Date (BS)">
+                  <input className={`${inputCls} font-mono`} placeholder="2083-01-01" value={academicYearStartDate} onChange={(e) => setAcademicYearStartDate(e.target.value)} />
+                </Field>
+                <Field label="Year End Date (BS)">
+                  <input className={`${inputCls} font-mono`} placeholder="2083-12-30" value={academicYearEndDate} onChange={(e) => setAcademicYearEndDate(e.target.value)} />
                 </Field>
                 <Field label="Default Monthly Tuition (NPR)">
                   <input type="number" min="0" className={`${inputCls} tabular-nums`} value={defaultTuitionFee} onChange={(e) => setDefaultTuitionFee(e.target.value)} />
@@ -697,7 +774,102 @@ function SetupWizard({
                 <Field label="Default Admission Fee (NPR)">
                   <input type="number" min="0" className={`${inputCls} tabular-nums`} value={defaultAdmissionFee} onChange={(e) => setDefaultAdmissionFee(e.target.value)} />
                 </Field>
+                <Field label="Total Examinations (Dynamic)">
+                  <input
+                    type="number"
+                    min="1"
+                    max="12"
+                    className={`${inputCls} font-mono tabular-nums`}
+                    value={examConfigs.length}
+                    onChange={(e) => applyExamCount(Number(e.target.value))}
+                  />
+                </Field>
               </div>
+
+              {/* Dynamic Academic & Examination Configuration */}
+              <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-slate-900">Academic &amp; Examination Configuration</p>
+                    <p className="text-[11px] text-slate-600">
+                      Student annual fees automatically split across these {examConfigs.length} examinations.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => applyExamCount(examConfigs.length + 1)}
+                    className={btnSecondaryCls}
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Add Exam
+                  </button>
+                </div>
+
+                <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                  {examConfigs.map((ex, idx) => (
+                    <div key={ex.id} className="bg-white border border-slate-200 rounded-lg p-2.5 grid sm:grid-cols-12 gap-2 items-center">
+                      <div className="sm:col-span-4 flex items-center gap-1.5">
+                        <span className="h-6 w-6 rounded bg-blue-100 text-blue-800 text-[11px] font-bold flex items-center justify-center shrink-0 tabular-nums">
+                          {idx + 1}
+                        </span>
+                        <input
+                          className={`${inputCls} py-1.5 text-xs`}
+                          placeholder="Examination name"
+                          value={ex.name}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setExamConfigs((prev) => prev.map((x, i) => (i === idx ? { ...x, name: val } : x)));
+                          }}
+                        />
+                      </div>
+                      <input
+                        className={`${inputCls} sm:col-span-2 py-1.5 text-[11px] font-mono`}
+                        placeholder="Start BS"
+                        value={ex.startDateBs}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setExamConfigs((prev) => prev.map((x, i) => (i === idx ? { ...x, startDateBs: val } : x)));
+                        }}
+                      />
+                      <input
+                        className={`${inputCls} sm:col-span-2 py-1.5 text-[11px] font-mono`}
+                        placeholder="Result BS"
+                        value={ex.resultPublishDateBs}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setExamConfigs((prev) => prev.map((x, i) => (i === idx ? { ...x, resultPublishDateBs: val } : x)));
+                        }}
+                      />
+                      <select
+                        className={`${inputCls} sm:col-span-2 py-1.5 text-[11px]`}
+                        value={ex.status}
+                        onChange={(e) => {
+                          const val = e.target.value as 'Scheduled' | 'Ongoing' | 'Completed' | 'Published';
+                          setExamConfigs((prev) => prev.map((x, i) => (i === idx ? { ...x, status: val } : x)));
+                        }}
+                      >
+                        <option>Scheduled</option>
+                        <option>Ongoing</option>
+                        <option>Completed</option>
+                        <option>Published</option>
+                      </select>
+                      <div className="sm:col-span-2 flex items-center justify-end gap-0.5">
+                        <button type="button" onClick={() => moveExam(idx, -1)} disabled={idx === 0} className="p-1 text-slate-500 hover:bg-slate-100 rounded disabled:opacity-30" title="Move up"><ArrowUp className="h-3.5 w-3.5" /></button>
+                        <button type="button" onClick={() => moveExam(idx, 1)} disabled={idx === examConfigs.length - 1} className="p-1 text-slate-500 hover:bg-slate-100 rounded disabled:opacity-30" title="Move down"><ArrowDown className="h-3.5 w-3.5" /></button>
+                        <button
+                          type="button"
+                          onClick={() => setExamConfigs((prev) => prev.length > 1 ? prev.filter((_, i) => i !== idx).map((item, i) => ({ ...item, order: i + 1 })) : prev)}
+                          disabled={examConfigs.length <= 1}
+                          className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded disabled:opacity-30"
+                          title="Remove exam"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
               <div className="space-y-2">
                 <p className="text-xs font-medium text-slate-700">Select Initial Classes (editable later in Academics)</p>
                 <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">

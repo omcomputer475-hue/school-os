@@ -15,6 +15,7 @@ import {
 } from '../ui/Primitives.tsx';
 import { apiRequest } from '../../lib/api.ts';
 import { DEFAULT_EXPENSE_CATEGORIES, formatNPR, todayKathmanduAd } from '../../lib/bsDate.ts';
+import { NepaliDatePicker } from '../NepaliDatePicker.tsx';
 import type { BootstrapData, PrintDocumentRequest } from '../../types.ts';
 
 export function ExpensesModule({
@@ -180,7 +181,7 @@ export function ExpensesModule({
             <Field label="Amount (NPR)" required><input type="number" min="1" step="0.01" required className={`${inputCls} tabular-nums`} value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} /></Field>
             <Field label="Vendor / Paid To"><input className={inputCls} value={form.vendor} onChange={(e) => setForm({ ...form, vendor: e.target.value })} placeholder="NEA / Supplier Name" /></Field>
             <Field label="Bill Number"><input className={inputCls} value={form.billNumber} onChange={(e) => setForm({ ...form, billNumber: e.target.value })} /></Field>
-            <Field label="Expense Date (AD)"><input type="date" className={inputCls} value={form.expenseDateAd} onChange={(e) => setForm({ ...form, expenseDateAd: e.target.value })} /></Field>
+            <Field label="Expense Date (BS)"><NepaliDatePicker valueAd={form.expenseDateAd} onChangeAd={(ad) => setForm({ ...form, expenseDateAd: ad })} /></Field>
             <Field label="Payment Account">
               <select className={inputCls} value={form.paymentAccountId} onChange={(e) => setForm({ ...form, paymentAccountId: e.target.value, paymentMethod: e.target.value === 'acc-1001' ? 'Cash' : 'Bank Transfer' })}>
                 {cashBankAccounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}

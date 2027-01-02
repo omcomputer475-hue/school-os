@@ -103,6 +103,19 @@ export interface SchoolProfile {
   updatedAt: string;
 }
 
+export interface ExamConfig {
+  id: string;
+  name: string;
+  order: number;
+  startDateAd: string;
+  endDateAd: string;
+  startDateBs: string;
+  endDateBs: string;
+  resultPublishDateAd?: string;
+  resultPublishDateBs?: string;
+  status: 'Scheduled' | 'Ongoing' | 'Completed' | 'Published';
+}
+
 export interface AcademicYear {
   id: string;
   name: string;
@@ -112,6 +125,7 @@ export interface AcademicYear {
   endDateBs: string;
   isCurrent: boolean;
   isArchived: boolean;
+  examConfigs?: ExamConfig[];
 }
 
 export interface SchoolClass {
@@ -235,6 +249,8 @@ export interface StaffMember {
   joiningDateBs: string;
   basicSalary: number;
   allowances: number;
+  previousSalaryDue?: number;
+  openingAdvance?: number;
   status: 'Active' | 'On Leave' | 'Resigned';
   createdAt: string;
 }
@@ -341,6 +357,10 @@ export interface FeePayment {
   id: string;
   receiptNumber: string;
   studentId: string;
+  academicYearId?: string;
+  examinationId?: string;
+  examName?: string;
+  familyId?: string;
   invoiceIds: string[];
   amount: number;
   discount: number;
@@ -350,10 +370,121 @@ export interface FeePayment {
   paymentDateBs: string;
   isAdvance: boolean;
   isRefund?: boolean;
+  isReversed?: boolean;
+  reversalOfId?: string;
+  idempotencyKey?: string;
   referenceNo: string;
   remarks: string;
   receivedBy: string;
   journalEntryId?: string;
+  createdAt: string;
+}
+
+export interface ExamInstallment {
+  id: string;
+  examConfigId: string;
+  examName: string;
+  order: number;
+  amount: number;
+  paidAmount: number;
+  dueDateAd?: string;
+  dueDateBs?: string;
+  status: 'Paid' | 'Unpaid' | 'Partial' | 'Overdue' | 'Pending';
+}
+
+export interface StudentFeePlan {
+  id: string;
+  studentId: string;
+  academicYearId: string;
+  annualTotalFee: number;
+  previousYearDue: number;
+  discount: number;
+  adjustmentAmount: number;
+  adjustmentNote: string;
+  installments: ExamInstallment[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StudentLedgerEntry {
+  id: string;
+  dateAd: string;
+  dateBs: string;
+  invoiceNumber: string;
+  studentId: string;
+  academicYearId: string;
+  examinationId?: string;
+  examName?: string;
+  particulars: string;
+  entryType: 'FEE_CHARGE' | 'PAYMENT' | 'DISCOUNT' | 'PREVIOUS_DUE' | 'ADVANCE' | 'ADJUSTMENT' | 'REVERSAL';
+  debit: number;
+  credit: number;
+  balanceAfter: number;
+  paymentMethod?: string;
+  referenceNo?: string;
+  sourceId?: string;
+  isReversed?: boolean;
+  reversalOfId?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface FamilyAccount {
+  id: string;
+  familyCode: string;
+  parentName: string;
+  contactNumber: string;
+  email?: string;
+  address: string;
+  studentIds: string[];
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeacherSalaryEntry {
+  id: string;
+  staffId: string;
+  academicYearId?: string;
+  entryDateAd: string;
+  entryDateBs: string;
+  salaryMonth: string;
+  entryType: 'SALARY_EARNED' | 'SALARY_PAYMENT' | 'ADVANCE' | 'ADJUSTMENT' | 'PREVIOUS_DUE' | 'REVERSAL';
+  voucherNumber?: string;
+  description: string;
+  monthlySalarySnapshot?: number;
+  previousDueSnapshot?: number;
+  advanceAmount?: number;
+  adjustmentAmount?: number;
+  debit: number; // reduces payable (payment, advance applied, deduction)
+  credit: number; // increases payable (salary earned, previous due)
+  payableAfter: number;
+  paymentMethod?: 'Cash' | 'Bank Transfer' | 'Online' | 'Cheque';
+  accountId?: string;
+  referenceNo?: string;
+  remarks?: string;
+  journalEntryId?: string;
+  isReversed?: boolean;
+  reversalOfId?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface OtherIncomeRecord {
+  id: string;
+  incomeNumber: string;
+  title: string;
+  category: string;
+  amount: number;
+  incomeDateAd: string;
+  incomeDateBs: string;
+  receivedFrom: string;
+  paymentMethod: 'Cash' | 'Bank Transfer' | 'Online' | 'Cheque';
+  accountId: string;
+  referenceNo: string;
+  description: string;
+  journalEntryId?: string;
+  createdBy: string;
   createdAt: string;
 }
 
@@ -577,6 +708,9 @@ export interface AuditLog {
   action: string;
   recordId: string;
   summary: string;
+  previousValue?: string;
+  updatedValue?: string;
+  approvedBy?: string;
   createdAt: string;
 }
 
@@ -589,10 +723,25 @@ export interface DocumentTemplateConfig {
   accentBorder: boolean;
 }
 
+export interface BackupConfig {
+  autoBackupEnabled: boolean;
+  backupInterval: 'manual' | 'hourly' | 'every_6h' | 'daily' | 'weekly';
+  backupTime: string;
+  autoSyncToSupabase: boolean;
+  keepLastBackups: number;
+  lastBackupAt?: string;
+  lastBackupBs?: string;
+  lastBackupFile?: string;
+  lastSyncAt?: string;
+  lastSyncStatus?: 'idle' | 'ok' | 'skipped' | 'error';
+  lastSyncMessage?: string;
+}
+
 export interface SchoolDatabase {
   school: SchoolProfile;
   sessionSecret?: string;
   localOnlyMode?: boolean;
+  backupConfig?: BackupConfig;
   sequences: Record<string, number>;
   roles: RoleDefinition[];
   users: UserAccount[];
@@ -611,6 +760,11 @@ export interface SchoolDatabase {
   feeStructures: FeeStructure[];
   feeInvoices: FeeInvoice[];
   feePayments: FeePayment[];
+  studentFeePlans?: StudentFeePlan[];
+  studentLedger?: StudentLedgerEntry[];
+  families?: FamilyAccount[];
+  teacherSalaryLedger?: TeacherSalaryEntry[];
+  otherIncomes?: OtherIncomeRecord[];
   accounts: Account[];
   journalEntries: JournalEntry[];
   expenses: Expense[];

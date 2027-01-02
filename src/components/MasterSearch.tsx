@@ -61,6 +61,8 @@ const MODULE_LINKS: { id: ModuleId; label: string; keywords: string }[] = [
   { id: 'timetable', label: 'Timetable & Routine', keywords: 'schedule class period routine' },
   { id: 'examinations', label: 'Examinations & Marks Entry', keywords: 'exam test marks max marks terminal' },
   { id: 'results', label: 'Results & Marksheets', keywords: 'gpa grade rank pass fail result marksheet' },
+  { id: 'quickbill', label: 'Quick Bill / POS Counter', keywords: 'quick bill pos counter receipt lump sum ek mustha' },
+  { id: 'termbills', label: 'Term Bills & Family (Daju) Bills', keywords: 'term bill bulk print family sibling daju month exam' },
   { id: 'fees', label: 'Fee Management & Structures', keywords: 'fee inv invoice bill due payment receipt structure class fee' },
   { id: 'expenses', label: 'Expense Management', keywords: 'exp voucher vendor bill spending cost' },
   { id: 'accounting', label: 'Double-Entry Accounting', keywords: 'ledger journal trial balance income sheet' },

@@ -8,9 +8,12 @@ import { MasterSearch, MasterSearchTrigger } from './components/MasterSearch.tsx
 import { LoadingScreen } from './components/LoadingScreen.tsx';
 import { DashboardView } from './components/modules/DashboardView.tsx';
 import { StudentsModule } from './components/modules/StudentsModule.tsx';
+import { FamiliesModule } from './components/modules/FamiliesModule.tsx';
 import { StaffModule } from './components/modules/StaffModule.tsx';
 import { AcademicsModule } from './components/modules/AcademicsModule.tsx';
 import { AttendanceModule, ExaminationsModule } from './components/modules/AttendanceExamsModule.tsx';
+import { QuickBillModule } from './components/modules/QuickBillModule.tsx';
+import { TermBillsModule } from './components/modules/TermBillsModule.tsx';
 import { FeesModule } from './components/modules/FeesModule.tsx';
 import { ExpensesModule } from './components/modules/ExpensesModule.tsx';
 import { AccountingModule, PayrollModule } from './components/modules/AccountingPayrollModule.tsx';
@@ -34,7 +37,8 @@ interface PublicStatus {
 export default function App() {
   const [status, setStatus] = useState<PublicStatus | null>(null);
   const [bootError, setBootError] = useState('');
-  const [splashActive, setSplashActive] = useState(true);
+  const [splashActive, setSplashActive] = useState(false);
+  const [welcomeDone, setWelcomeDone] = useState(false);
   const [loadingMsg, setLoadingMsg] = useState('Initializing SchoolOS...');
   const [user, setUser] = useState<ApiUser | null>(null);
   const [role, setRole] = useState<ApiRole | undefined>(undefined);
@@ -103,15 +107,7 @@ export default function App() {
   }, [user]);
 
   useEffect(() => {
-    let activeTimer = true;
-    const minTimer = window.setTimeout(() => {
-      if (activeTimer) setSplashActive(false);
-    }, 1150);
     loadStatus();
-    return () => {
-      activeTimer = false;
-      window.clearTimeout(minTimer);
-    };
   }, [loadStatus]);
 
   async function handleAuthenticated(authedUser: ApiUser, authedRole?: ApiRole) {
@@ -161,6 +157,21 @@ export default function App() {
     );
   }
 
+  // 10-second startup splash -> "Welcome to SchoolOS" -> "Get Started"
+  if (!welcomeDone) {
+    return (
+      <LoadingScreen
+        visible
+        durationMs={10000}
+        ready={Boolean(status) && !restoringSession}
+        setupCompleted={Boolean(status?.setupCompleted)}
+        schoolName={status?.schoolName}
+        logoUrl={status?.logoUrl}
+        onGetStarted={() => setWelcomeDone(true)}
+      />
+    );
+  }
+
   if (!status || restoringSession) {
     return (
       <LoadingScreen
@@ -202,10 +213,12 @@ export default function App() {
         return <StudentsModule data={data} mode="students" onRefresh={refreshData} onPrint={setPrintReq} />;
       case 'admissions':
         return <StudentsModule data={data} mode="admissions" onRefresh={refreshData} onPrint={setPrintReq} />;
+      case 'families':
+        return <FamiliesModule data={data} onRefresh={refreshData} onPrint={setPrintReq} />;
       case 'teachers':
-        return <StaffModule data={data} kind="teacher" onRefresh={refreshData} />;
+        return <StaffModule data={data} kind="teacher" onRefresh={refreshData} onPrint={setPrintReq} />;
       case 'staff':
-        return <StaffModule data={data} kind="staff" onRefresh={refreshData} />;
+        return <StaffModule data={data} kind="staff" onRefresh={refreshData} onPrint={setPrintReq} />;
       case 'academics':
         return <AcademicsModule data={data} mode="academics" onRefresh={refreshData} />;
       case 'timetable':
@@ -216,6 +229,10 @@ export default function App() {
         return <ExaminationsModule data={data} mode="examinations" onRefresh={refreshData} onPrint={setPrintReq} />;
       case 'results':
         return <ExaminationsModule data={data} mode="results" onRefresh={refreshData} onPrint={setPrintReq} />;
+      case 'quickbill':
+        return <QuickBillModule data={data} onRefresh={refreshData} onPrint={setPrintReq} />;
+      case 'termbills':
+        return <TermBillsModule data={data} onPrint={setPrintReq} />;
       case 'fees':
         return <FeesModule data={data} onRefresh={refreshData} onPrint={setPrintReq} />;
       case 'expenses':
@@ -251,30 +268,32 @@ export default function App() {
 
   return (
     <>
-      <AppShell
-        active={active}
-        onNavigate={setActive}
-        school={data.school}
-        user={user}
-        role={role}
-        pendingCount={data.metrics.pendingApprovals}
-        lang={lang}
-        calendarPref={calendarPref}
-        onToggleLang={() => setLang((prev) => (prev === 'en' ? 'ne' : 'en'))}
-        onToggleCalendar={() => setCalendarPref((prev) => (prev === 'BS' ? 'AD' : 'BS'))}
-        onLogout={handleLogout}
-        headerCenter={<MasterSearchTrigger onOpen={() => setSearchOpen(true)} />}
-      >
-        {renderModule()}
-      </AppShell>
-      <MasterSearch
-        data={data}
-        role={role}
-        open={searchOpen}
-        onOpenChange={setSearchOpen}
-        onNavigate={setActive}
-        onPrint={setPrintReq}
-      />
+      <div className={printReq ? 'no-print' : undefined}>
+        <AppShell
+          active={active}
+          onNavigate={setActive}
+          school={data.school}
+          user={user}
+          role={role}
+          pendingCount={data.metrics.pendingApprovals}
+          lang={lang}
+          calendarPref={calendarPref}
+          onToggleLang={() => setLang((prev) => (prev === 'en' ? 'ne' : 'en'))}
+          onToggleCalendar={() => setCalendarPref((prev) => (prev === 'BS' ? 'AD' : 'BS'))}
+          onLogout={handleLogout}
+          headerCenter={<MasterSearchTrigger onOpen={() => setSearchOpen(true)} />}
+        >
+          {renderModule()}
+        </AppShell>
+        <MasterSearch
+          data={data}
+          role={role}
+          open={searchOpen}
+          onOpenChange={setSearchOpen}
+          onNavigate={setActive}
+          onPrint={setPrintReq}
+        />
+      </div>
       <A4PrintModal req={printReq} data={data} onClose={() => setPrintReq(null)} />
     </>
   );

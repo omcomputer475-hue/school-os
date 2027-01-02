@@ -94,6 +94,36 @@
   animation: schoolosProgressSweep 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
+@keyframes schoolosFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.welcome-fade-up {
+  animation: schoolosFadeUp 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes schoolosPulseRing {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scale(1.1);
+    opacity: 0.15;
+  }
+}
+
+.loading-pulse-ring {
+  animation: schoolosPulseRing 2.6s ease-in-out infinite;
+}
+
 /* A4 Print Engine */
 .a4-sheet {
   width: 210mm;
@@ -127,6 +157,9 @@
     background: #ffffff !important;
     margin: 0 !important;
     padding: 0 !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
   }
@@ -135,6 +168,7 @@
   }
   .print-only-container {
     position: static !important;
+    inset: auto !important;
     overflow: visible !important;
     background: #ffffff !important;
     padding: 0 !important;
@@ -142,16 +176,25 @@
     box-shadow: none !important;
     width: auto !important;
     height: auto !important;
+    display: block !important;
   }
   .a4-sheet,
   .a4-sheet-landscape {
     margin: 0 !important;
     box-shadow: none !important;
     border: none !important;
-    page-break-after: always;
-  }
-  .a4-sheet:last-child,
-  .a4-sheet-landscape:last-child {
+    min-height: 0 !important;
     page-break-after: auto;
+    break-after: auto;
+  }
+  .print-page-break {
+    page-break-after: always !important;
+    break-after: page !important;
+  }
+  tr,
+  img,
+  .print-avoid-break {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
   }
 }

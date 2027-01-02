@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Copy, LayoutGrid, List, Pencil, Plus, Printer, RefreshCw, Save, Trash2, Wallet } from 'lucide-react';
+import { Columns2, Copy, LayoutGrid, List, Pencil, Plus, Printer, RefreshCw, RotateCcw, Save, Trash2, Wallet } from 'lucide-react';
 import {
   btnPrimaryCls,
   btnSecondaryCls,
@@ -25,10 +25,22 @@ export function FeesModule({
   onRefresh: () => Promise<void>;
   onPrint: (req: PrintDocumentRequest) => void;
 }) {
-  const [tab, setTab] = useState<'invoices' | 'payments' | 'structures'>('invoices');
+  const [tab, setTab] = useState<'invoices' | 'payments' | 'ledger' | 'structures'>('invoices');
   const [billingOpen, setBillingOpen] = useState(false);
   const [customInvOpen, setCustomInvOpen] = useState(false);
   const [payOpen, setPayOpen] = useState(false);
+  const [dualOpen, setDualOpen] = useState(false);
+  const [dualForm, setDualForm] = useState({
+    studentId1: data.students[0]?.id || '',
+    invoiceId1: '',
+    studentId2: data.students[1]?.id || data.students[0]?.id || '',
+    invoiceId2: '',
+  });
+  const [ledgerStudentId, setLedgerStudentId] = useState(data.students[0]?.id || '');
+  const [ledgerScope, setLedgerScope] = useState<'all' | 'daily' | 'monthly' | 'year' | 'exam'>('all');
+  const [ledgerExam, setLedgerExam] = useState('ALL');
+  const [reverseTarget, setReverseTarget] = useState<{ id: string; receiptNumber: string } | null>(null);
+  const [reverseReason, setReverseReason] = useState('');
   const [catOpen, setCatOpen] = useState(false);
   const [editingCatId, setEditingCatId] = useState<string | null>(null);
   const [confirmDeleteCat, setConfirmDeleteCat] = useState<{ id: string; name: string } | null>(null);
@@ -55,6 +67,8 @@ export function FeesModule({
   const [payForm, setPayForm] = useState({
     studentId: data.students[0]?.id || '',
     invoiceId: '',
+    examinationId: '',
+    examName: '',
     amount: '',
     discount: '0',
     paymentMethod: 'Cash',
@@ -63,6 +77,11 @@ export function FeesModule({
     remarks: '',
     isAdvance: false,
   });
+
+  const currentAy = data.academicYears.find((a) => a.isCurrent) || data.academicYears[0];
+  const activeExams = currentAy?.examConfigs && currentAy.examConfigs.length > 0
+    ? [...currentAy.examConfigs].sort((a, b) => a.order - b.order)
+    : [];
 
   const [catForm, setCatForm] = useState({
     name: '',
@@ -206,22 +225,48 @@ export function FeesModule({
     setBusy(true);
     setError('');
     try {
+      const idempotencyKey = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `pay-${Date.now()}-${Math.random()}`;
       const res = await apiRequest<{ payment: { receiptNumber: string; id: string } }>('/api/fee-payments', {
         method: 'POST',
         body: JSON.stringify({
           ...payForm,
           invoiceId: payForm.invoiceId || undefined,
+          examinationId: payForm.examinationId || undefined,
+          examName: payForm.examName || undefined,
+          academicYearId: currentAy?.id,
+          idempotencyKey,
           amount: Number(payForm.amount),
           discount: Number(payForm.discount || 0),
         }),
       });
       setPayOpen(false);
       setMsg(`Payment received! Receipt ${res.payment.receiptNumber} posted to ledger.`);
-      setPayForm({ ...payForm, amount: '', discount: '0', referenceNo: '', remarks: '', invoiceId: '' });
+      setPayForm({ ...payForm, amount: '', discount: '0', referenceNo: '', remarks: '', invoiceId: '', examinationId: '', examName: '' });
       await onRefresh();
       onPrint({ type: 'receipt', id: res.payment.id });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Payment failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmReversePayment(e: React.FormEvent) {
+    e.preventDefault();
+    if (!reverseTarget) return;
+    setBusy(true);
+    setError('');
+    try {
+      await apiRequest(`/api/fee-payments/${reverseTarget.id}/reverse`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: reverseReason || 'Authorized reversal' }),
+      });
+      setMsg(`Reversed payment ${reverseTarget.receiptNumber} with audit trail.`);
+      setReverseTarget(null);
+      setReverseReason('');
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reverse payment.');
     } finally {
       setBusy(false);
     }
@@ -393,6 +438,10 @@ export function FeesModule({
         subtitle="Automated monthly billing, duplicate prevention, partial & advance payments, and A4 receipts."
         actions={
           <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={() => setDualOpen(true)} className={btnSecondaryCls} disabled={data.students.length === 0}>
+              <Columns2 className="h-3.5 w-3.5" />
+              Dual Bill (A4 Landscape)
+            </button>
             <button type="button" onClick={() => setBillingOpen(true)} className={btnSecondaryCls} disabled={!data.students.length}>
               <RefreshCw className="h-3.5 w-3.5" />
               Auto Monthly Billing
@@ -421,9 +470,9 @@ export function FeesModule({
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex gap-1 p-1 bg-slate-200/60 rounded-xl">
-          {(['invoices', 'payments', 'structures'] as const).map((t) => (
+          {(['invoices', 'payments', 'ledger', 'structures'] as const).map((t) => (
             <button key={t} type="button" onClick={() => setTab(t)} className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg capitalize ${tab === t ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'}`}>
-              {t === 'structures' ? 'Fee Structures' : t}
+              {t === 'structures' ? 'Fee Structures' : t === 'ledger' ? 'Student Ledger' : t}
             </button>
           ))}
         </div>
@@ -559,7 +608,16 @@ export function FeesModule({
                       <td className="px-3 py-2.5 font-mono text-xs text-slate-600">{p.paymentDateBs} BS</td>
                       <td className="px-3 py-2.5 text-xs">{p.paymentMethod}</td>
                       <td className="px-3 py-2.5 text-right font-mono text-xs font-semibold tabular-nums text-emerald-700">{formatNPR(p.amount)}</td>
-                      <td className="px-4 py-2.5 text-right">
+                      <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1">
+                        {!p.isReversed && !p.isRefund && (
+                          <button
+                            type="button"
+                            onClick={() => { setReverseTarget({ id: p.id, receiptNumber: p.receiptNumber }); setReverseReason(''); }}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-amber-700 bg-amber-50 hover:bg-amber-100 rounded-lg"
+                          >
+                            <RotateCcw className="h-3 w-3" /> Reverse
+                          </button>
+                        )}
                         <button type="button" onClick={() => onPrint({ type: 'receipt', id: p.id })} className={btnSecondaryCls}><Printer className="h-3.5 w-3.5" /> A4</button>
                       </td>
                     </tr>
@@ -570,6 +628,108 @@ export function FeesModule({
           </div>
         )
       )}
+
+      {tab === 'ledger' && (() => {
+        const st = data.students.find((s) => s.id === ledgerStudentId) || data.students[0];
+        const allEntries = st ? (data.studentLedger || []).filter((l) => l.studentId === st.id) : [];
+        const todayStr = new Date().toISOString().slice(0, 10);
+        const monthStr = todayStr.slice(0, 7);
+        const entries = allEntries.filter((l) => {
+          if (ledgerScope === 'daily') return l.dateAd === todayStr;
+          if (ledgerScope === 'monthly') return l.dateAd.startsWith(monthStr);
+          if (ledgerScope === 'year' && currentAy) return l.academicYearId === currentAy.id;
+          if (ledgerScope === 'exam' && ledgerExam !== 'ALL') return l.examName === ledgerExam;
+          return true;
+        });
+        const totalDr = entries.reduce((s, l) => s + l.debit, 0);
+        const totalCr = entries.reduce((s, l) => s + l.credit, 0);
+        return (
+          <div className="space-y-4">
+            <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center gap-3 justify-between">
+              <div className="flex flex-wrap items-center gap-2.5 flex-1">
+                <select className={`${inputCls} sm:w-64`} value={st?.id || ''} onChange={(e) => setLedgerStudentId(e.target.value)}>
+                  {data.students.map((s) => (
+                    <option key={s.id} value={s.id}>{s.fullName} ({s.studentCode}) — Due: {formatNPR(s.balance)}</option>
+                  ))}
+                </select>
+                <select className={`${inputCls} sm:w-40`} value={ledgerScope} onChange={(e) => setLedgerScope(e.target.value as 'all' | 'daily' | 'monthly' | 'year' | 'exam')}>
+                  <option value="all">Complete History</option>
+                  <option value="year">Current Year</option>
+                  <option value="monthly">This Month</option>
+                  <option value="daily">Today</option>
+                  <option value="exam">Examination-wise</option>
+                </select>
+                {ledgerScope === 'exam' && (
+                  <select className={`${inputCls} sm:w-44`} value={ledgerExam} onChange={(e) => setLedgerExam(e.target.value)}>
+                    <option value="ALL">All Exams</option>
+                    {Array.from(new Set(allEntries.map((l) => l.examName).filter(Boolean))).map((name) => (
+                      <option key={name} value={name}>{name}</option>
+                    ))}
+                  </select>
+                )}
+              </div>
+              {st && (
+                <div className="flex flex-wrap gap-2">
+                  <ExportButtons
+                    filename={`student-ledger-${st.studentCode}`}
+                    rows={entries.map((l) => ({
+                      DateBS: l.dateBs, InvoiceNo: l.invoiceNumber, Exam: l.examName || '', Particulars: l.particulars,
+                      Debit: l.debit, Credit: l.credit, Balance: l.balanceAfter, Method: l.paymentMethod || '', Ref: l.referenceNo || '',
+                    }))}
+                  />
+                  <button type="button" onClick={() => onPrint({ type: 'student_ledger', studentId: st.id })} className={btnPrimaryCls}>
+                    <Printer className="h-3.5 w-3.5" /> Print / PDF Ledger
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {!st || entries.length === 0 ? (
+              <EmptyState icon={<Wallet className="h-6 w-6" />} title="No ledger entries found" description="Fee charges, payments, discounts, and adjustments for the selected student appear automatically here." />
+            ) : (
+              <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                      <tr>
+                        <th className="px-3 py-2.5 text-left">Date (BS)</th>
+                        <th className="px-3 py-2.5 text-left">Invoice / Ref</th>
+                        <th className="px-3 py-2.5 text-left">Exam</th>
+                        <th className="px-3 py-2.5 text-left">Particulars</th>
+                        <th className="px-3 py-2.5 text-right">Debit</th>
+                        <th className="px-3 py-2.5 text-right">Credit</th>
+                        <th className="px-3 py-2.5 text-right">Balance</th>
+                        <th className="px-3 py-2.5 text-left">Method</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {entries.map((l) => (
+                        <tr key={l.id} className="hover:bg-slate-50/70">
+                          <td className="px-3 py-2 font-mono whitespace-nowrap">{l.dateBs}</td>
+                          <td className="px-3 py-2 font-mono whitespace-nowrap">{l.invoiceNumber}</td>
+                          <td className="px-3 py-2 text-slate-600">{l.examName || '-'}</td>
+                          <td className="px-3 py-2">{l.particulars}</td>
+                          <td className="px-3 py-2 text-right font-mono text-rose-700">{l.debit > 0 ? formatNPR(l.debit) : '-'}</td>
+                          <td className="px-3 py-2 text-right font-mono text-emerald-700">{l.credit > 0 ? formatNPR(l.credit) : '-'}</td>
+                          <td className="px-3 py-2 text-right font-mono font-bold">{formatNPR(l.balanceAfter)}</td>
+                          <td className="px-3 py-2 text-slate-600">{l.paymentMethod || '-'}</td>
+                        </tr>
+                      ))}
+                      <tr className="bg-slate-50 font-bold border-t-2 border-slate-200">
+                        <td colSpan={4} className="px-3 py-2.5 text-right">Totals</td>
+                        <td className="px-3 py-2.5 text-right font-mono text-rose-700">{formatNPR(totalDr)}</td>
+                        <td className="px-3 py-2.5 text-right font-mono text-emerald-700">{formatNPR(totalCr)}</td>
+                        <td className="px-3 py-2.5 text-right font-mono">{formatNPR(st.balance)}</td>
+                        <td />
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {tab === 'structures' && (
         sortedClasses.length === 0 ? (
@@ -957,9 +1117,105 @@ export function FeesModule({
               </select>
             </Field>
           </div>
+          {activeExams.length > 0 && (
+            <Field label="Allocate to Examination (Optional)">
+              <select
+                className={inputCls}
+                value={payForm.examinationId}
+                onChange={(e) => {
+                  const found = activeExams.find((ex) => ex.id === e.target.value);
+                  setPayForm({ ...payForm, examinationId: e.target.value, examName: found?.name || '' });
+                }}
+              >
+                <option value="">General / Auto-allocate oldest due</option>
+                {activeExams.map((ex) => <option key={ex.id} value={ex.id}>{ex.name}</option>)}
+              </select>
+            </Field>
+          )}
           <Field label="Reference / Remarks"><input className={inputCls} value={payForm.remarks} onChange={(e) => setPayForm({ ...payForm, remarks: e.target.value })} placeholder="Cheque no. / eSewa / bank ref" /></Field>
           <label className="flex items-center gap-2 text-xs text-slate-700"><input type="checkbox" checked={payForm.isAdvance} onChange={(e) => setPayForm({ ...payForm, isAdvance: e.target.checked })} /> Record as Advance Fee Liability</label>
           <div className="flex justify-end gap-2"><button type="button" onClick={() => setPayOpen(false)} className={btnSecondaryCls}>Cancel</button><button type="submit" disabled={busy} className={btnPrimaryCls}>{busy ? 'Posting...' : 'Receive & Print Receipt'}</button></div>
+        </form>
+      </Modal>
+
+      {/* Dual-Student A4 Landscape Invoice Modal */}
+      <Modal open={dualOpen} title="Dual-Student Invoice (A4 Landscape)" onClose={() => setDualOpen(false)} size="lg">
+        <div className="space-y-4">
+          <p className="text-xs text-slate-600">
+            Select two different students to print two independent invoices side-by-side on a single A4 Landscape sheet with a center cutting line and verification QR codes.
+          </p>
+          <div className="grid sm:grid-cols-2 gap-4">
+            <div className="p-3.5 rounded-xl border border-blue-200 bg-blue-50/40 space-y-2.5">
+              <p className="text-xs font-bold text-blue-950">Left Bill — Student 1</p>
+              <Field label="Student">
+                <select className={inputCls} value={dualForm.studentId1} onChange={(e) => setDualForm({ ...dualForm, studentId1: e.target.value, invoiceId1: '' })}>
+                  {data.students.map((s) => <option key={s.id} value={s.id}>{s.fullName} ({s.studentCode})</option>)}
+                </select>
+              </Field>
+              <Field label="Invoice (Optional)">
+                <select className={inputCls} value={dualForm.invoiceId1} onChange={(e) => setDualForm({ ...dualForm, invoiceId1: e.target.value })}>
+                  <option value="">Latest / Account Summary</option>
+                  {data.feeInvoices.filter((i) => i.studentId === dualForm.studentId1).map((i) => (
+                    <option key={i.id} value={i.id}>{i.invoiceNumber} — {i.billingPeriod}</option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+            <div className="p-3.5 rounded-xl border border-blue-200 bg-blue-50/40 space-y-2.5">
+              <p className="text-xs font-bold text-blue-950">Right Bill — Student 2</p>
+              <Field label="Student">
+                <select className={inputCls} value={dualForm.studentId2} onChange={(e) => setDualForm({ ...dualForm, studentId2: e.target.value, invoiceId2: '' })}>
+                  {data.students.map((s) => <option key={s.id} value={s.id}>{s.fullName} ({s.studentCode})</option>)}
+                </select>
+              </Field>
+              <Field label="Invoice (Optional)">
+                <select className={inputCls} value={dualForm.invoiceId2} onChange={(e) => setDualForm({ ...dualForm, invoiceId2: e.target.value })}>
+                  <option value="">Latest / Account Summary</option>
+                  {data.feeInvoices.filter((i) => i.studentId === dualForm.studentId2).map((i) => (
+                    <option key={i.id} value={i.id}>{i.invoiceNumber} — {i.billingPeriod}</option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button type="button" onClick={() => setDualOpen(false)} className={btnSecondaryCls}>Cancel</button>
+            <button
+              type="button"
+              onClick={() => {
+                setDualOpen(false);
+                onPrint({
+                  type: 'dual_invoice_landscape',
+                  studentId: dualForm.studentId1,
+                  id: dualForm.invoiceId1 || undefined,
+                  studentId2: dualForm.studentId2,
+                  invoiceId2: dualForm.invoiceId2 || undefined,
+                  orientation: 'landscape',
+                });
+              }}
+              className={btnPrimaryCls}
+            >
+              <Printer className="h-3.5 w-3.5" /> Open Dual A4 Landscape Preview
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Reverse Payment Modal */}
+      <Modal open={Boolean(reverseTarget)} title={`Reverse Payment ${reverseTarget?.receiptNumber || ''}`} onClose={() => setReverseTarget(null)} size="md">
+        <form onSubmit={confirmReversePayment} className="space-y-4">
+          <p className="text-xs text-slate-600">
+            Reversing creates an immutable reversal entry in the student ledger, receipt history, and general ledger without deleting historical records.
+          </p>
+          <Field label="Reason for Reversal" required>
+            <input required className={inputCls} placeholder="e.g. Duplicate entry / bounced cheque" value={reverseReason} onChange={(e) => setReverseReason(e.target.value)} />
+          </Field>
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setReverseTarget(null)} className={btnSecondaryCls}>Cancel</button>
+            <button type="submit" disabled={busy} className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-amber-600 text-white hover:bg-amber-700">
+              {busy ? 'Reversing...' : 'Confirm Reversal'}
+            </button>
+          </div>
         </form>
       </Modal>
 

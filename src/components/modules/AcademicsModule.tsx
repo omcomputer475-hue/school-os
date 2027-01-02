@@ -11,6 +11,7 @@ import {
 } from '../ui/Primitives.tsx';
 import { apiRequest } from '../../lib/api.ts';
 import { todayKathmanduAd } from '../../lib/bsDate.ts';
+import { NepaliDatePicker } from '../NepaliDatePicker.tsx';
 import type { BootstrapData } from '../../types.ts';
 
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
@@ -320,7 +321,7 @@ export function AcademicsModule({
           </div>
           <Field label="Title" required><input required className={inputCls} value={hwForm.title} onChange={(e) => setHwForm({ ...hwForm, title: e.target.value })} /></Field>
           <Field label="Instructions"><textarea rows={3} className={inputCls} value={hwForm.description} onChange={(e) => setHwForm({ ...hwForm, description: e.target.value })} /></Field>
-          <Field label="Due Date (AD)"><input type="date" className={inputCls} value={hwForm.dueDateAd} onChange={(e) => setHwForm({ ...hwForm, dueDateAd: e.target.value })} /></Field>
+          <Field label="Due Date (BS)"><NepaliDatePicker valueAd={hwForm.dueDateAd} onChangeAd={(ad) => setHwForm({ ...hwForm, dueDateAd: ad })} /></Field>
           <div className="flex justify-end gap-2"><button type="button" onClick={() => setHwOpen(false)} className={btnSecondaryCls}>Cancel</button><button type="submit" className={btnPrimaryCls}>Assign</button></div>
         </form>
       </Modal>

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   LayoutDashboard,
   Users,
+  UsersRound,
   UserPlus,
   GraduationCap,
   Briefcase,
@@ -29,9 +30,10 @@ import {
   PanelLeftClose,
   Menu,
   X,
+  Zap,
 } from 'lucide-react';
 import { t, type Lang } from '../lib/i18n.ts';
-import { todayKathmanduAd, todayKathmanduBs } from '../lib/bsDate.ts';
+import { formatBsReadable, todayKathmanduAd, todayKathmanduBs } from '../lib/bsDate.ts';
 import type { ApiRole, ApiSchool, ApiUser, ModuleId } from '../types.ts';
 
 import { SCHOOLOS_LOGO_URL } from './LoadingScreen.tsx';
@@ -56,6 +58,7 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { id: 'students', icon: Users },
       { id: 'admissions', icon: UserPlus },
+      { id: 'families', icon: UsersRound },
       { id: 'teachers', icon: GraduationCap },
       { id: 'staff', icon: Briefcase },
       { id: 'academics', icon: BookOpen },
@@ -68,6 +71,8 @@ const NAV_GROUPS: NavGroup[] = [
   {
     label: 'Finance & Accounting',
     items: [
+      { id: 'quickbill', icon: Zap },
+      { id: 'termbills', icon: FileSpreadsheet },
       { id: 'fees', icon: Wallet },
       { id: 'expenses', icon: Receipt },
       { id: 'accounting', icon: Landmark },
@@ -132,7 +137,7 @@ export function AppShell({
     return role.modules.includes(id);
   };
 
-  const todayDisplay = calendarPref === 'BS' ? `${todayKathmanduBs()} BS` : todayKathmanduAd();
+  const todayDisplay = calendarPref === 'BS' ? formatBsReadable(todayKathmanduBs(), lang) : todayKathmanduAd();
 
   const mobileTabs: { id: ModuleId | 'more'; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'dashboard', label: t('home', lang), icon: LayoutDashboard },

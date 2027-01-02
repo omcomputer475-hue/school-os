@@ -2,6 +2,7 @@ export type ModuleId =
   | 'dashboard'
   | 'students'
   | 'admissions'
+  | 'families'
   | 'teachers'
   | 'staff'
   | 'academics'
@@ -9,6 +10,8 @@ export type ModuleId =
   | 'timetable'
   | 'examinations'
   | 'results'
+  | 'quickbill'
+  | 'termbills'
   | 'fees'
   | 'expenses'
   | 'accounting'
@@ -27,16 +30,26 @@ export type ModuleId =
 export interface PrintDocumentRequest {
   type:
     | 'invoice'
+    | 'dual_invoice_landscape'
+    | 'term_bill'
+    | 'term_bill_bulk'
+    | 'all_terms_bill'
     | 'receipt'
     | 'statement'
+    | 'student_ledger'
     | 'expense_voucher'
     | 'journal_voucher'
     | 'payslip'
+    | 'salary_voucher'
+    | 'teacher_salary_ledger'
+    | 'cash_book'
+    | 'annual_financial_summary'
     | 'id_card'
     | 'id_cards_bulk'
     | 'admit_card'
     | 'admit_cards_bulk'
     | 'marksheet'
+    | 'marksheets_bulk'
     | 'tc'
     | 'certificate'
     | 'trial_balance'
@@ -44,8 +57,21 @@ export interface PrintDocumentRequest {
     | 'balance_sheet';
   id?: string;
   studentId?: string;
+  studentId2?: string;
+  studentIds?: string[];
+  invoiceId2?: string;
+  staffId?: string;
   examinationId?: string;
+  termLabel?: string;
+  termAmount?: number;
+  monthLabel?: string;
+  bsYear?: number;
+  bsMonth?: number;
+  familyBundle?: boolean;
+  academicYearId?: string;
   classId?: string;
+  dateFilter?: string;
+  monthFilter?: string;
   orientation?: 'portrait' | 'landscape';
 }
 
@@ -218,7 +244,17 @@ export interface ApiStaff {
   joiningDateBs: string;
   basicSalary: number;
   allowances: number;
+  previousSalaryDue?: number;
+  openingAdvance?: number;
   status: string;
+  salarySummary?: {
+    monthlySalary: number;
+    previousDue: number;
+    totalEarned: number;
+    totalPaid: number;
+    totalAdvance: number;
+    remainingPayable: number;
+  };
 }
 
 export interface ApiLeave {
@@ -334,6 +370,10 @@ export interface ApiFeePayment {
   id: string;
   receiptNumber: string;
   studentId: string;
+  academicYearId?: string;
+  examinationId?: string;
+  examName?: string;
+  familyId?: string;
   invoiceIds: string[];
   amount: number;
   discount: number;
@@ -343,9 +383,144 @@ export interface ApiFeePayment {
   paymentDateBs: string;
   isAdvance: boolean;
   isRefund?: boolean;
+  isReversed?: boolean;
+  reversalOfId?: string;
   referenceNo: string;
   remarks: string;
   receivedBy: string;
+}
+
+export interface ApiExamConfig {
+  id: string;
+  name: string;
+  order: number;
+  startDateAd: string;
+  endDateAd: string;
+  startDateBs: string;
+  endDateBs: string;
+  resultPublishDateAd?: string;
+  resultPublishDateBs?: string;
+  status: 'Scheduled' | 'Ongoing' | 'Completed' | 'Published';
+}
+
+export interface ApiAcademicYear {
+  id: string;
+  name: string;
+  startDateAd?: string;
+  endDateAd?: string;
+  startDateBs: string;
+  endDateBs: string;
+  isCurrent: boolean;
+  isArchived?: boolean;
+  examConfigs?: ApiExamConfig[];
+}
+
+export interface ApiExamInstallment {
+  id: string;
+  examConfigId: string;
+  examName: string;
+  order: number;
+  amount: number;
+  paidAmount: number;
+  dueDateAd?: string;
+  dueDateBs?: string;
+  status: 'Paid' | 'Unpaid' | 'Partial' | 'Overdue' | 'Pending';
+}
+
+export interface ApiStudentFeePlan {
+  id: string;
+  studentId: string;
+  academicYearId: string;
+  annualTotalFee: number;
+  previousYearDue: number;
+  discount: number;
+  adjustmentAmount: number;
+  adjustmentNote: string;
+  installments: ApiExamInstallment[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ApiStudentLedgerEntry {
+  id: string;
+  dateAd: string;
+  dateBs: string;
+  invoiceNumber: string;
+  studentId: string;
+  academicYearId: string;
+  examinationId?: string;
+  examName?: string;
+  particulars: string;
+  entryType: 'FEE_CHARGE' | 'PAYMENT' | 'DISCOUNT' | 'PREVIOUS_DUE' | 'ADVANCE' | 'ADJUSTMENT' | 'REVERSAL';
+  debit: number;
+  credit: number;
+  balanceAfter: number;
+  paymentMethod?: string;
+  referenceNo?: string;
+  sourceId?: string;
+  isReversed?: boolean;
+  reversalOfId?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface ApiFamilyAccount {
+  id: string;
+  familyCode: string;
+  parentName: string;
+  contactNumber: string;
+  email?: string;
+  address: string;
+  studentIds: string[];
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ApiTeacherSalaryEntry {
+  id: string;
+  staffId: string;
+  academicYearId?: string;
+  entryDateAd: string;
+  entryDateBs: string;
+  salaryMonth: string;
+  entryType: 'SALARY_EARNED' | 'SALARY_PAYMENT' | 'ADVANCE' | 'ADJUSTMENT' | 'PREVIOUS_DUE' | 'REVERSAL';
+  voucherNumber?: string;
+  description: string;
+  monthlySalarySnapshot?: number;
+  previousDueSnapshot?: number;
+  advanceAmount?: number;
+  adjustmentAmount?: number;
+  debit: number;
+  credit: number;
+  payableAfter: number;
+  paymentMethod?: string;
+  accountId?: string;
+  referenceNo?: string;
+  remarks?: string;
+  journalEntryId?: string;
+  isReversed?: boolean;
+  reversalOfId?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface ApiOtherIncome {
+  id: string;
+  incomeNumber: string;
+  title: string;
+  category: string;
+  amount: number;
+  incomeDateAd: string;
+  incomeDateBs: string;
+  receivedFrom: string;
+  paymentMethod: string;
+  accountId: string;
+  referenceNo: string;
+  description: string;
+  journalEntryId?: string;
+  createdBy: string;
+  createdAt: string;
 }
 
 export interface ApiAccount {
@@ -543,6 +718,9 @@ export interface ApiAuditLog {
   action: string;
   recordId: string;
   summary: string;
+  previousValue?: string;
+  updatedValue?: string;
+  approvedBy?: string;
   createdAt: string;
 }
 
@@ -556,7 +734,7 @@ export interface BootstrapData {
     defaultOrientation: 'portrait' | 'landscape';
     accentBorder: boolean;
   };
-  academicYears: { id: string; name: string; startDateBs: string; endDateBs: string; isCurrent: boolean }[];
+  academicYears: ApiAcademicYear[];
   classes: ApiClass[];
   subjects: ApiSubject[];
   timetable: ApiTimetableSlot[];
@@ -571,6 +749,11 @@ export interface BootstrapData {
   feeStructures: ApiFeeStructure[];
   feeInvoices: ApiFeeInvoice[];
   feePayments: ApiFeePayment[];
+  studentFeePlans: ApiStudentFeePlan[];
+  studentLedger: ApiStudentLedgerEntry[];
+  families: ApiFamilyAccount[];
+  teacherSalaryLedger: ApiTeacherSalaryEntry[];
+  otherIncomes: ApiOtherIncome[];
   accounts: ApiAccount[];
   journalEntries: ApiJournalEntry[];
   expenses: ApiExpense[];
@@ -605,6 +788,11 @@ export interface BootstrapData {
     cashBalance: number;
     bankBalance: number;
     pendingApprovals: number;
+    totalAnnualFees?: number;
+    currentExamCollection?: number;
+    totalSalaryPayable?: number;
+    totalSalaryPaid?: number;
+    totalOtherIncome?: number;
   };
   supabase: {
     configured: boolean;
@@ -620,4 +808,27 @@ export interface BootstrapData {
       storageModeEnv: string;
     };
   };
+  backupConfig?: BackupConfig;
+}
+
+export interface BackupConfig {
+  autoBackupEnabled: boolean;
+  backupInterval: 'manual' | 'hourly' | 'every_6h' | 'daily' | 'weekly';
+  backupTime: string;
+  autoSyncToSupabase: boolean;
+  keepLastBackups: number;
+  lastBackupAt?: string;
+  lastBackupBs?: string;
+  lastBackupFile?: string;
+  lastSyncAt?: string;
+  lastSyncStatus?: 'idle' | 'ok' | 'skipped' | 'error';
+  lastSyncMessage?: string;
+}
+
+export interface BackupSnapshotInfo {
+  filename: string;
+  sizeBytes: number;
+  createdAt: string;
+  createdBs: string;
+  reason?: string;
 }

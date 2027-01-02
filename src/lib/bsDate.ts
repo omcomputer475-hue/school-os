@@ -155,11 +155,22 @@ export function formatBsReadable(bsStr?: string, lang: 'en' | 'ne' = 'en'): stri
   return `${d} ${monthLabel} ${y} BS`;
 }
 
+export function getBsMonthDays(bsYear: number, bsMonth: number): number {
+  const months = BS_MONTH_DAYS[bsYear] || BS_MONTH_DAYS[2083];
+  const idx = Math.max(0, Math.min(11, Math.floor(bsMonth) - 1));
+  return months[idx] || 30;
+}
+
+export function formatBsDate(bsStr?: string, adStr?: string): string {
+  const effectiveBs = bsStr || (adStr ? adToBs(adStr) : '');
+  return effectiveBs ? `${effectiveBs} BS` : '-';
+}
+
 export function formatDualDate(adStr?: string, bsStr?: string, pref: 'BS' | 'AD' = 'BS', lang: 'en' | 'ne' = 'en'): string {
   const effectiveBs = bsStr || (adStr ? adToBs(adStr) : '');
   const effectiveAd = adStr || (bsStr ? bsToAd(bsStr) : '');
   if (!effectiveBs && !effectiveAd) return '-';
-  if (pref === 'BS') return `${formatBsReadable(effectiveBs, lang)} (${effectiveAd})`;
+  if (pref === 'BS') return formatBsReadable(effectiveBs, lang);
   return `${effectiveAd} (${effectiveBs} BS)`;
 }
 

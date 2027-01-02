@@ -13,20 +13,21 @@ import {
 } from '../ui/Primitives.tsx';
 import { apiRequest } from '../../lib/api.ts';
 import { adToBs, formatNPR, nebGradeFromPercentage, todayKathmanduAd } from '../../lib/bsDate.ts';
-import type { ApiExam, ApiStudent, BootstrapData, PrintDocumentRequest } from '../../types.ts';
+import { NepaliDatePicker } from '../NepaliDatePicker.tsx';
+import { computeAutoExamSplit } from '../../lib/billingHelpers.ts';
+import type { ApiExam, ApiExamConfig, ApiStudent, BootstrapData, PrintDocumentRequest } from '../../types.ts';
 
-function getDealStatusForExam(student: ApiStudent, exam: ApiExam, paidTotal: number) {
+function getDealStatusForExam(student: ApiStudent, exam: ApiExam, paidTotal: number, examConfigs: ApiExamConfig[]) {
   const deal = student.yearlyGuardianDeal;
   if (!deal || deal.agreedAmount <= 0) return null;
-  const pct =
-    exam.examType === 'First Terminal'
-      ? deal.examMilestones.firstTermPct
-      : exam.examType === 'Second Terminal'
-        ? deal.examMilestones.secondTermPct
-        : exam.examType === 'Third Terminal'
-          ? deal.examMilestones.thirdTermPct
-          : deal.examMilestones.finalPct;
-  const expected = Math.round((deal.agreedAmount * pct) / 100);
+  const splits = computeAutoExamSplit(deal.agreedAmount, examConfigs);
+  const idx =
+    splits.findIndex((s) => s.name.toLowerCase().includes(exam.examType.toLowerCase().split(' ')[0])) >= 0
+      ? splits.findIndex((s) => s.name.toLowerCase().includes(exam.examType.toLowerCase().split(' ')[0]))
+      : Math.max(0, splits.length - 1);
+  const row = splits[idx];
+  const expected = Math.round(row?.cumulativeAmount ?? deal.agreedAmount);
+  const pct = row?.cumulativePct ?? 100;
   return {
     agreed: deal.agreedAmount,
     pct,
@@ -113,7 +114,7 @@ export function AttendanceModule({
             {data.classes.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
           </select>
         )}
-        <input type="date" value={dateAd} onChange={(e) => setDateAd(e.target.value)} className={`${inputCls} w-44`} />
+        <NepaliDatePicker compact valueAd={dateAd} onChangeAd={(ad) => setDateAd(ad)} />
         <button
           type="button"
           onClick={() => {
@@ -340,7 +341,8 @@ export function ExaminationsModule({
       const anyFailed = subjectRows.some((r) => r.m && !r.passed);
       const pct = full > 0 ? Math.round((obtained / full) * 1000) / 10 : 0;
       const gradeInfo = nebGradeFromPercentage(pct);
-      const dealStatus = getDealStatusForExam(st, activeExam, paidByStudent[st.id] || 0);
+      const currentAy = data.academicYears.find((y) => y.id === activeExam.academicYearId) || data.academicYears.find((y) => y.isCurrent) || data.academicYears[0];
+      const dealStatus = getDealStatusForExam(st, activeExam, paidByStudent[st.id] || 0, currentAy?.examConfigs || []);
       return {
         student: st,
         subjectRows,
@@ -384,13 +386,29 @@ export function ExaminationsModule({
         subtitle="Strict max-mark protection, NEB GPA & letter grades, class ranking, guardian deal tracking, and A4 marksheets."
         actions={
           <div className="flex flex-wrap gap-2">
+            {selectedExamId && selectedClassId && mode === 'results' && (
+              <button
+                type="button"
+                onClick={() =>
+                  onPrint({
+                    type: 'marksheets_bulk',
+                    examinationId: selectedExamId,
+                    classId: selectedClassId,
+                  })
+                }
+                className={btnPrimaryCls}
+              >
+                <Printer className="h-3.5 w-3.5" />
+                Print All Marksheets (A4)
+              </button>
+            )}
             {selectedExamId && selectedClassId && (
               <button type="button" onClick={() => onPrint({ type: 'admit_cards_bulk', examinationId: selectedExamId, classId: selectedClassId })} className={btnSecondaryCls}>
                 <Printer className="h-3.5 w-3.5" />
                 Admit Cards (A4)
               </button>
             )}
-            <button type="button" onClick={() => setCreateOpen(true)} className={btnPrimaryCls}>
+            <button type="button" onClick={() => setCreateOpen(true)} className={mode === 'results' ? btnSecondaryCls : btnPrimaryCls}>
               <Plus className="h-3.5 w-3.5" />
               New Examination
             </button>
@@ -680,8 +698,8 @@ export function ExaminationsModule({
           <Field label="Examination Name" required><input required className={inputCls} value={examForm.name} onChange={(e) => setExamForm({ ...examForm, name: e.target.value })} placeholder="First Terminal Examination 2083" /></Field>
           <Field label="Type"><select className={inputCls} value={examForm.examType} onChange={(e) => setExamForm({ ...examForm, examType: e.target.value })}><option>First Terminal</option><option>Second Terminal</option><option>Third Terminal</option><option>Final Examination</option><option>Unit Test</option></select></Field>
           <div className="grid grid-cols-2 gap-3">
-            <Field label="Start Date (AD)"><input type="date" className={inputCls} value={examForm.startDateAd} onChange={(e) => setExamForm({ ...examForm, startDateAd: e.target.value })} /></Field>
-            <Field label="End Date (AD)"><input type="date" className={inputCls} value={examForm.endDateAd} onChange={(e) => setExamForm({ ...examForm, endDateAd: e.target.value })} /></Field>
+            <Field label="Start Date (BS)"><NepaliDatePicker valueAd={examForm.startDateAd} onChangeAd={(ad) => setExamForm({ ...examForm, startDateAd: ad })} /></Field>
+            <Field label="End Date (BS)"><NepaliDatePicker valueAd={examForm.endDateAd} onChangeAd={(ad) => setExamForm({ ...examForm, endDateAd: ad })} /></Field>
           </div>
           <Field label="Admit Card Instructions"><textarea rows={2} className={inputCls} value={examForm.instructions} onChange={(e) => setExamForm({ ...examForm, instructions: e.target.value })} /></Field>
           <div className="flex justify-end gap-2"><button type="button" onClick={() => setCreateOpen(false)} className={btnSecondaryCls}>Cancel</button><button type="submit" className={btnPrimaryCls}>Create Exam</button></div>
